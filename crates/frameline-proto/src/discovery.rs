@@ -295,6 +295,23 @@ pub fn ensure_nmcli_auto_connect(interface: &str) -> Result<()> {
     ])?;
     require_nmcli_success("configure NetworkManager connection", output)?;
 
-    let output = nmcli_output(&["connection", "up", &connection])?;
+    let output = nmcli_output(&nmcli_connection_up_args(&connection))?;
     require_nmcli_success("activate NetworkManager connection", output)
+}
+
+fn nmcli_connection_up_args(connection: &str) -> Vec<&str> {
+    vec!["--wait", "10", "connection", "up", connection]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nmcli_connection_up_uses_bounded_wait() {
+        assert_eq!(
+            nmcli_connection_up_args("frameline-usbeth0"),
+            ["--wait", "10", "connection", "up", "frameline-usbeth0"]
+        );
+    }
 }

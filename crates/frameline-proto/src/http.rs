@@ -7,6 +7,10 @@ use crate::error::{Error, Result};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CHUNKED_WIRE_BYTES: usize = MAX_BODY_BYTES + 64 * 1024 + 2;
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
+const MAX_TRAILER_LINE_BYTES: usize = 8192;
+const MAX_TRAILER_COUNT: usize = 64;
 
 /// Minimal blocking HTTP/1.1 client for the camera's control plane.
 ///
@@ -314,14 +318,24 @@ fn connect_bound(
     Ok(unsafe { TcpStream::from_raw_fd(owned) })
 }
 
+fn read_some(stream: &mut TcpStream, chunk: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match stream.read(chunk) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 fn fill_some(stream: &mut TcpStream, buf: &mut Vec<u8>, limit: usize) -> Result<()> {
+    if buf.len() >= limit {
+        return Err(Error::invalid_http("HTTP response exceeds size limit"));
+    }
     let mut chunk = [0u8; 8192];
-    let n = stream.read(&mut chunk)?;
+    let wanted = (limit - buf.len()).min(chunk.len());
+    let n = read_some(stream, &mut chunk[..wanted])?;
     if n == 0 {
         return Err(Error::invalid_http("unexpected EOF while reading response"));
-    }
-    if buf.len() + n > limit {
-        return Err(Error::invalid_http("HTTP response exceeds size limit"));
     }
     buf.extend_from_slice(&chunk[..n]);
     Ok(())
@@ -339,54 +353,86 @@ fn ensure_buffered(
     Ok(())
 }
 
-fn read_crlf_line(stream: &mut TcpStream, buffered: &mut Vec<u8>) -> Result<Vec<u8>> {
+fn read_crlf_line(
+    stream: &mut TcpStream,
+    buffered: &mut Vec<u8>,
+    max_line_bytes: usize,
+    too_long: &'static str,
+) -> Result<Vec<u8>> {
     loop {
         if let Some(pos) = buffered.windows(2).position(|w| w == b"\r\n") {
+            if pos > max_line_bytes {
+                return Err(Error::invalid_http(too_long));
+            }
             let line: Vec<u8> = buffered.drain(..pos).collect();
             buffered.drain(..2);
             return Ok(line);
         }
-        fill_some(stream, buffered, MAX_BODY_BYTES)?;
+        if buffered.len() > max_line_bytes + 1 {
+            return Err(Error::invalid_http(too_long));
+        }
+        fill_some(stream, buffered, MAX_CHUNKED_WIRE_BYTES)?;
     }
 }
 
-fn read_chunked_body(
-    stream: &mut TcpStream,
-    initial: Vec<u8>,
-    already_buffered: usize,
-) -> Result<Vec<u8>> {
+fn add_chunked_wire(total_buffered: &mut usize, bytes: usize) -> Result<()> {
+    *total_buffered = total_buffered
+        .checked_add(bytes)
+        .ok_or_else(|| Error::invalid_http("chunked response length overflow"))?;
+    if *total_buffered > MAX_CHUNKED_WIRE_BYTES {
+        return Err(Error::invalid_http("chunked response exceeds size limit"));
+    }
+    Ok(())
+}
+
+fn read_chunked_body(stream: &mut TcpStream, initial: Vec<u8>) -> Result<Vec<u8>> {
     let mut buffered = initial;
-    let mut total_buffered = already_buffered;
+    let mut total_buffered = 0usize;
     let mut body = Vec::new();
 
     loop {
-        let line = read_crlf_line(stream, &mut buffered)?;
+        let line = read_crlf_line(
+            stream,
+            &mut buffered,
+            MAX_CHUNK_LINE_BYTES,
+            "chunk-size line exceeds size limit",
+        )?;
+        add_chunked_wire(&mut total_buffered, line.len() + 2)?;
         let line_text = std::str::from_utf8(&line)
             .map_err(|_| Error::invalid_http("chunk size is not valid ASCII"))?;
         let size_text = line_text.split(';').next().unwrap_or_default().trim();
         let size = usize::from_str_radix(size_text, 16)
             .map_err(|_| Error::invalid_http(format!("invalid chunk size {size_text:?}")))?;
-        if size > MAX_BODY_BYTES || body.len() + size > MAX_BODY_BYTES {
+        let new_body_len = body
+            .len()
+            .checked_add(size)
+            .ok_or_else(|| Error::invalid_http("chunked response body length overflow"))?;
+        if size > MAX_BODY_BYTES || new_body_len > MAX_BODY_BYTES {
             return Err(Error::invalid_http("chunked response body exceeds size limit"));
         }
 
         if size == 0 {
+            let mut trailer_count = 0usize;
             loop {
-                let trailer = read_crlf_line(stream, &mut buffered)?;
+                let trailer = read_crlf_line(
+                    stream,
+                    &mut buffered,
+                    MAX_TRAILER_LINE_BYTES,
+                    "chunk trailer line exceeds size limit",
+                )?;
+                add_chunked_wire(&mut total_buffered, trailer.len() + 2)?;
                 if trailer.is_empty() {
                     return Ok(body);
                 }
-                if trailer.len() > MAX_HEADER_BYTES {
-                    return Err(Error::invalid_http("chunk trailer exceeds size limit"));
+                trailer_count += 1;
+                if trailer_count > MAX_TRAILER_COUNT {
+                    return Err(Error::invalid_http("chunk trailer count exceeds size limit"));
                 }
             }
         }
 
-        ensure_buffered(stream, &mut buffered, size + 2, MAX_BODY_BYTES)?;
-        total_buffered = total_buffered.saturating_add(size + 2);
-        if total_buffered > MAX_BODY_BYTES {
-            return Err(Error::invalid_http("chunked response exceeds size limit"));
-        }
+        ensure_buffered(stream, &mut buffered, size + 2, MAX_BODY_BYTES + 2)?;
+        add_chunked_wire(&mut total_buffered, size + 2)?;
         body.extend_from_slice(&buffered[..size]);
         if buffered.get(size) != Some(&b'\r') || buffered.get(size + 1) != Some(&b'\n') {
             return Err(Error::invalid_http("chunk data is not followed by CRLF"));
@@ -457,7 +503,7 @@ fn read_response(stream: &mut TcpStream) -> Result<HttpResponse> {
     let body = if no_body {
         Vec::new()
     } else if is_chunked {
-        read_chunked_body(stream, initial_body.clone(), initial_body.len())?
+        read_chunked_body(stream, initial_body)?
     } else if let Some(value) = header("content-length") {
         let len: usize = value
             .parse()
@@ -475,7 +521,7 @@ fn read_response(stream: &mut TcpStream) -> Result<HttpResponse> {
         let mut buffered = initial_body;
         loop {
             let mut chunk = [0u8; 8192];
-            let n = stream.read(&mut chunk)?;
+            let n = read_some(stream, &mut chunk)?;
             if n == 0 {
                 break;
             }
@@ -495,14 +541,112 @@ fn read_response(stream: &mut TcpStream) -> Result<HttpResponse> {
     })
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
     fn ipv4_sockaddr_uses_wire_octet_order() {
         let addr = sockaddr_in(Ipv4Addr::new(172, 29, 151, 53), 8080);
         assert_eq!(addr.sin_addr.s_addr.to_ne_bytes(), [172, 29, 151, 53]);
         assert_eq!(addr.sin_port, 8080u16.to_be());
+    }
+
+    fn parse_wire_response(response: Vec<u8>) -> Result<HttpResponse> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(&response);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let parsed = read_response(&mut client);
+        drop(client);
+        server.join().unwrap();
+        parsed
+    }
+
+    fn chunked_response(body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        response
+    }
+
+    fn expect_invalid_http(result: Result<HttpResponse>, needle: &str) {
+        match result {
+            Err(Error::InvalidHttpResponse(message)) => {
+                assert!(message.contains(needle), "{message} must contain {needle}");
+            }
+            other => panic!("expected invalid HTTP error containing {needle}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chunked_maximum_body_allows_trailing_crlf() {
+        let body = vec![0x61u8; MAX_BODY_BYTES];
+        let parsed = parse_wire_response(chunked_response(&body)).unwrap();
+        assert_eq!(parsed.body.len(), MAX_BODY_BYTES);
+        assert!(parsed.body.iter().all(|byte| *byte == 0x61));
+    }
+
+    #[test]
+    fn chunked_extensions_and_bounded_trailers_are_accepted() {
+        let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n2;extension=yes\r\nbc\r\n0\r\n".to_vec();
+        for i in 0..MAX_TRAILER_COUNT {
+            response.extend_from_slice(format!("X-Trailer-{i}: yes\r\n").as_bytes());
+        }
+        response.extend_from_slice(b"\r\n");
+        let parsed = parse_wire_response(response).unwrap();
+        assert_eq!(parsed.body, b"abc");
+    }
+
+    #[test]
+    fn chunk_size_line_length_is_bounded() {
+        let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        response.extend(std::iter::repeat_n(b'1', MAX_CHUNK_LINE_BYTES + 1));
+        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        expect_invalid_http(parse_wire_response(response), "chunk-size line");
+    }
+
+    #[test]
+    fn trailer_line_length_is_bounded() {
+        let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: ".to_vec();
+        response.extend(std::iter::repeat_n(b'x', MAX_TRAILER_LINE_BYTES));
+        response.extend_from_slice(b"\r\n\r\n");
+        expect_invalid_http(parse_wire_response(response), "trailer line");
+    }
+
+    #[test]
+    fn trailer_count_is_bounded() {
+        let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+        for i in 0..=MAX_TRAILER_COUNT {
+            response.extend_from_slice(format!("X-Trailer-{i}: yes\r\n").as_bytes());
+        }
+        response.extend_from_slice(b"\r\n");
+        expect_invalid_http(parse_wire_response(response), "trailer count");
+    }
+
+    #[test]
+    fn chunked_body_decoded_size_is_still_bounded() {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            MAX_BODY_BYTES + 1
+        )
+        .into_bytes();
+        response.extend_from_slice(b"0\r\n\r\n");
+        expect_invalid_http(parse_wire_response(response), "body exceeds size limit");
     }
 }

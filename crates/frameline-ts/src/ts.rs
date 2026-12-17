@@ -13,6 +13,7 @@ use crate::sps::SpsInfo;
 #[derive(Debug)]
 pub struct TsDemuxer {
     aus: AuAssembler,
+    program: Option<u16>,
     pmt_pid: Option<u16>,
     video_pid: Option<u16>,
     last_cc: Option<u8>,
@@ -33,6 +34,7 @@ impl TsDemuxer {
     pub fn new() -> Self {
         Self {
             aus: AuAssembler::new(),
+            program: None,
             pmt_pid: None,
             video_pid: None,
             last_cc: None,
@@ -111,7 +113,12 @@ impl TsDemuxer {
             let program = u16::from_be_bytes([section[i], section[i + 1]]);
             let pid = u16::from_be_bytes([section[i + 2], section[i + 3]]) & 0x1FFF;
             if program != 0 {
-                self.pmt_pid = Some(pid);
+                if self.program != Some(program) || self.pmt_pid != Some(pid) {
+                    self.program = Some(program);
+                    self.pmt_pid = Some(pid);
+                    self.video_pid = None;
+                    self.reset_stream_state();
+                }
                 return;
             }
             i += 4;
@@ -130,27 +137,48 @@ impl TsDemuxer {
         if i > section.len() {
             return;
         }
+        let mut new_video_pid = None;
         while i + 5 <= section.len() {
             let stream_type = section[i];
             let pid = u16::from_be_bytes([section[i + 1], section[i + 2]]) & 0x1FFF;
             let es_info = (u16::from_be_bytes([section[i + 3], section[i + 4]]) & 0x0FFF) as usize;
             if stream_type == 0x1B {
-                self.video_pid = Some(pid);
+                new_video_pid = Some(pid);
             }
             i = i.saturating_add(5).saturating_add(es_info);
         }
+        if new_video_pid != self.video_pid {
+            self.reset_stream_state();
+            self.video_pid = new_video_pid;
+        }
+    }
+
+    fn reset_stream_state(&mut self) {
+        self.last_cc = None;
+        self.pes_buf.clear();
+        self.expected_len = None;
+        self.pes_len_known = false;
+        self.corrupt = false;
+        self.dropping = false;
+        self.aus.cached_sps = None;
+        self.aus.cached_pps = None;
+        self.aus.sps_info = None;
+        self.aus.last_pts_33 = None;
     }
 
     /// Returns `(continuity_gap, take_payload)`.
     fn observe_cc(&mut self, pkt: &Packet<'_>) -> (bool, bool) {
-        if !pkt.has_payload {
-            return (false, false);
-        }
         let mut gap = pkt.tei;
         let take = !pkt.tei;
         if pkt.discontinuity {
-            self.last_cc = Some(pkt.cc);
-            return (gap, take);
+            // An adaptation-only discontinuity packet does not carry a payload,
+            // so its CC is not a baseline. Remembering it drops a following
+            // payload that repeats that CC and flags a reset CC as a gap.
+            self.last_cc = if pkt.has_payload { Some(pkt.cc) } else { None };
+            return (gap || !self.pes_buf.is_empty(), take);
+        }
+        if !pkt.has_payload {
+            return (false, false);
         }
         if let Some(last) = self.last_cc {
             let expected = last.wrapping_add(1) & 0x0F;
@@ -639,4 +667,201 @@ mod tests {
         assert!(aus[1].has_b_slice);
         assert_eq!(aus[1].pts_90k, Some(5_000));
     }
+
+    fn pat_program(program: u16, pmt_pid: u16) -> Vec<u8> {
+        let mut body = vec![0x00, 0xB0, 13, 0x00, 0x01, 0xC1, 0x00, 0x00];
+        body.extend_from_slice(&program.to_be_bytes());
+        let pid = 0xE000 | pmt_pid;
+        body.push((pid >> 8) as u8);
+        body.push(pid as u8);
+        let mut payload = vec![0x00];
+        payload.extend(with_crc(body));
+        payload
+    }
+
+    fn adaptation_discontinuity(pid: u16, cc: u8) -> [u8; 188] {
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = ((pid >> 8) as u8) & 0x1F;
+        pkt[2] = pid as u8;
+        pkt[3] = 0x20 | (cc & 0x0F);
+        pkt[4] = 183;
+        pkt[5] = 0x80;
+        pkt
+    }
+
+    fn send_single_clean_au(demux: &mut TsDemuxer, cc: u8) {
+        let mut es = vec![0, 0, 0, 1];
+        es.extend_from_slice(HERO13_SPS);
+        es.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80]);
+        es.extend_from_slice(&[0, 0, 0, 1, 0x65, 0xB8, 0x00]);
+        let pes = pes_video(Some(90_000), &es);
+        let aus = demux.push(&ts_packet(0x0101, true, cc, &pes)).unwrap();
+        assert_eq!(aus.len(), 1);
+        assert!(!aus[0].corrupt);
+        assert!(demux.cached_sps().is_some());
+        assert!(demux.cached_pps().is_some());
+        assert!(demux.sps_info().is_some());
+    }
+
+    #[test]
+    fn video_pid_change_resets_partial_pes_cc_and_parameter_sets() {
+        let mut demux = TsDemuxer::new();
+        prime(&mut demux);
+        send_single_clean_au(&mut demux, 0);
+
+        let old_es = [0u8, 0, 0, 1, 0x65, 0x88, 0x10];
+        let open = pes_unbounded(1_000, &old_es);
+        assert!(demux.push(&ts_packet(0x0101, true, 1, &open)).unwrap().is_empty());
+        assert!(!demux.pes_buf.is_empty());
+
+        let replacement = ts_packet(0x1000, true, 1, &pmt(&[(0x1B, 0x0201), (0x0F, 0x0102)]));
+        assert!(demux.push(&replacement).unwrap().is_empty());
+        assert_eq!(demux.video_pid(), Some(0x0201));
+        assert!(demux.pes_buf.is_empty());
+        assert!(demux.last_cc.is_none());
+        assert!(demux.cached_sps().is_none());
+        assert!(demux.cached_pps().is_none());
+        assert!(demux.sps_info().is_none());
+
+        let new_es = [0u8, 0, 0, 1, 0x41, 0xA0, 0x00];
+        let new_pes = pes_video(Some(2_000), &new_es);
+        // CC 7 would be a gap from the old PID's counter. After the reset it is
+        // simply the first continuity counter of the replacement video PID.
+        let aus = demux.push(&ts_packet(0x0201, true, 7, &new_pes)).unwrap();
+        assert_eq!(aus.len(), 1, "the stale partial PES must not close into the new stream");
+        assert!(!aus[0].corrupt);
+        assert_eq!(aus[0].data, new_es);
+        assert_eq!(aus[0].pts_90k, Some(2_000));
+    }
+
+    #[test]
+    fn replacement_pmt_without_h264_clears_video_pid_and_parameter_sets() {
+        let mut demux = TsDemuxer::new();
+        prime(&mut demux);
+        send_single_clean_au(&mut demux, 0);
+
+        let replacement = ts_packet(0x1000, true, 1, &pmt(&[(0x0F, 0x0102)]));
+        assert!(demux.push(&replacement).unwrap().is_empty());
+        assert_eq!(demux.video_pid(), None);
+        assert!(demux.cached_sps().is_none());
+        assert!(demux.cached_pps().is_none());
+        assert!(demux.sps_info().is_none());
+
+        let es = [0u8, 0, 0, 1, 0x65, 0x88, 0x10];
+        let pes = pes_video(Some(3_000), &es);
+        assert!(demux.push(&ts_packet(0x0101, true, 1, &pes)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pat_program_or_pmt_change_resets_video_state() {
+        let mut demux = TsDemuxer::new();
+        prime(&mut demux);
+        send_single_clean_au(&mut demux, 0);
+
+        let same_pmt_new_program = ts_packet(0, true, 1, &pat_program(2, 0x1000));
+        assert!(demux.push(&same_pmt_new_program).unwrap().is_empty());
+        assert_eq!(demux.video_pid(), None);
+        assert!(demux.cached_sps().is_none());
+        assert!(demux.sps_info().is_none());
+
+        let restore = ts_packet(0x1000, true, 2, &pmt(&[(0x1B, 0x0101)]));
+        assert!(demux.push(&restore).unwrap().is_empty());
+        assert_eq!(demux.video_pid(), Some(0x0101));
+        send_single_clean_au(&mut demux, 9);
+
+        let new_pmt = ts_packet(0, true, 2, &pat_program(2, 0x1001));
+        assert!(demux.push(&new_pmt).unwrap().is_empty());
+        assert_eq!(demux.video_pid(), None);
+        assert!(demux.cached_sps().is_none());
+        assert!(demux.last_cc.is_none());
+    }
+
+    #[test]
+    fn adaptation_discontinuity_marks_open_pes_corrupt() {
+        let mut demux = TsDemuxer::new();
+        prime(&mut demux);
+        let es1 = [0u8, 0, 0, 1, 0x65, 0x88, 0x10];
+        let open = pes_unbounded(1_000, &es1);
+        assert!(demux.push(&ts_packet(0x0101, true, 0, &open)).unwrap().is_empty());
+
+        assert!(demux.push(&adaptation_discontinuity(0x0101, 0)).unwrap().is_empty());
+
+        let es2 = [0u8, 0, 0, 1, 0x41, 0xA0, 0x00];
+        let next = pes_video(Some(2_000), &es2);
+        let aus = demux.push(&ts_packet(0x0101, true, 1, &next)).unwrap();
+        assert_eq!(aus.len(), 2);
+        assert!(aus[0].corrupt);
+        assert_eq!(aus[0].data, es1);
+        assert!(!aus[1].corrupt);
+        assert_eq!(aus[1].data, es2);
+    }
+
+    #[test]
+    fn adaptation_only_discontinuity_accepts_same_cc_payload() {
+        let mut demux = TsDemuxer::new();
+        prime(&mut demux);
+        let es = [0u8, 0, 0, 1, 0x65, 0x88, 0x10];
+        let pes = pes_video(Some(1_000), &es);
+        let aus = demux.push(&ts_packet(0x0101, true, 5, &pes)).unwrap();
+        assert_eq!(aus.len(), 1);
+        assert!(!aus[0].corrupt);
+
+        assert!(demux.push(&adaptation_discontinuity(0x0101, 5)).unwrap().is_empty());
+
+        let es2 = [0u8, 0, 0, 1, 0x65, 0x88, 0x11];
+        let next = pes_video(Some(2_000), &es2);
+        let aus = demux.push(&ts_packet(0x0101, true, 5, &next)).unwrap();
+        assert_eq!(
+            aus.len(),
+            1,
+            "same CC after an adaptation-only discontinuity must not be dropped"
+        );
+        assert!(!aus[0].corrupt);
+        assert_eq!(aus[0].data, es2);
+        assert_eq!(aus[0].pts_90k, Some(2_000));
+    }
+
+    #[test]
+    fn adaptation_only_discontinuity_accepts_reset_cc_payload() {
+        let mut demux = TsDemuxer::new();
+        prime(&mut demux);
+        let es = [0u8, 0, 0, 1, 0x65, 0x88, 0x10];
+        let pes = pes_video(Some(1_000), &es);
+        let aus = demux.push(&ts_packet(0x0101, true, 5, &pes)).unwrap();
+        assert_eq!(aus.len(), 1);
+
+        assert!(demux.push(&adaptation_discontinuity(0x0101, 5)).unwrap().is_empty());
+
+        let es2 = [0u8, 0, 0, 1, 0x41, 0xA0, 0x00];
+        let next = pes_video(Some(30), &es2);
+        let aus = demux.push(&ts_packet(0x0101, true, 0, &next)).unwrap();
+        assert_eq!(aus.len(), 1, "a reset CC must not be treated as a continuity gap");
+        assert!(!aus[0].corrupt);
+        assert_eq!(aus[0].data, es2);
+        assert!(aus[0].has_b_slice);
+        assert_eq!(aus[0].pts_90k, Some(30));
+    }
+
+    #[test]
+    fn video_pid_change_resets_pts_unwrap_baseline() {
+        let mut demux = TsDemuxer::new();
+        prime(&mut demux);
+        let es = [0u8, 0, 0, 1, 0x41, 0xA0, 0x00];
+        let high = (1 << 33) - 20;
+        let pes = pes_video(Some(high), &es);
+        let aus = demux.push(&ts_packet(0x0101, true, 0, &pes)).unwrap();
+        assert_eq!(aus[0].pts_90k, Some(high));
+
+        let replacement = ts_packet(0x1000, true, 1, &pmt(&[(0x1B, 0x0201)]));
+        assert!(demux.push(&replacement).unwrap().is_empty());
+        assert!(demux.aus.last_pts_33.is_none());
+
+        let pes2 = pes_video(Some(30), &es);
+        let aus = demux.push(&ts_packet(0x0201, true, 0, &pes2)).unwrap();
+        assert_eq!(aus.len(), 1);
+        assert!(!aus[0].corrupt);
+        assert_eq!(aus[0].pts_90k, Some(30));
+    }
+
 }

@@ -1,5 +1,6 @@
 use frameline_frame::{AccessUnit, MAX_ACCESS_UNIT_BYTES};
 
+use crate::annexb::scan_annex_b_au;
 use crate::au::AuAssembler;
 use crate::error::Error;
 use crate::pts::strip_pes;
@@ -38,6 +39,8 @@ pub struct RtpH264Depacketizer {
     pending_pts: Option<u64>,
     pending_is_33: bool,
     corrupt: bool,
+    discontinuity: bool,
+    active_timestamp: Option<u32>,
     last_seq: Option<u16>,
 }
 
@@ -56,6 +59,8 @@ impl RtpH264Depacketizer {
             pending_pts: None,
             pending_is_33: false,
             corrupt: false,
+            discontinuity: false,
+            active_timestamp: None,
             last_seq: None,
         }
     }
@@ -79,9 +84,18 @@ impl RtpH264Depacketizer {
     /// Push one RTP packet. Returns an access unit when the marker bit ends it.
     pub fn push(&mut self, packet: &[u8]) -> Result<Option<AccessUnit>, Error> {
         let rtp = parse_rtp(packet)?;
+        let timestamp_changed = self.active_timestamp.is_some_and(|active| active != rtp.timestamp);
+        if timestamp_changed {
+            self.discard_incomplete_picture();
+        }
+        self.active_timestamp = Some(rtp.timestamp);
         if let Some(prev) = self.last_seq {
             if rtp.seq != prev.wrapping_add(1) {
-                self.corrupt = true;
+                if timestamp_changed {
+                    self.discontinuity = true;
+                } else {
+                    self.corrupt = true;
+                }
             }
         }
         self.last_seq = Some(rtp.seq);
@@ -103,6 +117,27 @@ impl RtpH264Depacketizer {
         } else {
             Ok(None)
         }
+    }
+
+    /// Drop a picture that did not finish on the previous RTP timestamp.
+    ///
+    /// An orphan FU-A continuation leaves `au_buf` and `fu` empty while still
+    /// holding `corrupt` and `pending_pts`. Those must not leak into the next
+    /// picture, including a fresh HERO13 PES IDR.
+    fn discard_incomplete_picture(&mut self) {
+        if self.au_buf.is_empty()
+            && self.fu.is_none()
+            && !self.corrupt
+            && self.pending_pts.is_none()
+        {
+            return;
+        }
+        self.au_buf.clear();
+        self.fu = None;
+        self.pending_pts = None;
+        self.pending_is_33 = false;
+        self.corrupt = false;
+        self.discontinuity = true;
     }
 
     fn note_time(&mut self, timestamp: u32) {
@@ -162,6 +197,9 @@ impl RtpH264Depacketizer {
         let frag = &payload[2..];
         let mut mark_corrupt = false;
         if start {
+            if self.fu.is_some() {
+                self.corrupt = true;
+            }
             let mut buf = Vec::new();
             // orig_type 0 is the HERO13 PES carrier, not a real NAL header.
             // Live FU-A folds PES byte 0 into the indicator, so the start
@@ -233,13 +271,23 @@ impl RtpH264Depacketizer {
             self.finish_fu();
         }
         if self.au_buf.is_empty() {
+            if self.corrupt {
+                self.discontinuity = true;
+            }
             self.corrupt = false;
             self.pending_pts = None;
             self.pending_is_33 = false;
             return None;
         }
         let data = std::mem::take(&mut self.au_buf);
-        let corrupt = std::mem::take(&mut self.corrupt);
+        let mut corrupt = std::mem::take(&mut self.corrupt);
+        let is_idr = scan_annex_b_au(&data).is_idr;
+        if is_idr {
+            self.discontinuity = false;
+        } else if self.discontinuity {
+            corrupt = true;
+            self.discontinuity = false;
+        }
         let pts = self.pending_pts.take();
         let is_33 = self.pending_is_33;
         self.pending_is_33 = false;
@@ -559,4 +607,105 @@ mod tests {
         assert!(au.data.starts_with(&[0, 0, 0, 1, 0x61]));
         assert!(!au.is_idr);
     }
+
+    #[test]
+    fn timestamp_change_discards_corrupt_incomplete_before_fresh_pes_idr() {
+        let mut dep = RtpH264Depacketizer::new();
+        assert!(dep.push(&rtp(&[0x41, 0xAA], false, 1, 100)).unwrap().is_none());
+        // Reserved NAL type 30 corrupts the still-incomplete first timestamp.
+        assert!(dep.push(&rtp(&[0x7E, 0x00], false, 2, 100)).unwrap().is_none());
+
+        let es = hero13_es();
+        let pes = pes_video(Some(180_000), &es);
+        let au = dep
+            .push(&rtp(&pes, true, 3, 200))
+            .unwrap()
+            .expect("fresh PES IDR emits");
+        assert_hero13_picture(&au, &es, 180_000);
+    }
+
+    #[test]
+    fn fu_a_start_while_unfinished_marks_corrupt() {
+        let mut dep = RtpH264Depacketizer::new();
+        assert!(dep.push(&rtp(&[0x7C, 0x85, 0x11], false, 1, 50)).unwrap().is_none());
+        assert!(dep.push(&rtp(&[0x7C, 0x85, 0x22], false, 2, 50)).unwrap().is_none());
+        let au = dep
+            .push(&rtp(&[0x7C, 0x45, 0x33], true, 3, 50))
+            .unwrap()
+            .expect("end fragment emits");
+        assert!(au.corrupt);
+    }
+
+    #[test]
+    fn empty_corrupt_emit_marks_next_non_idr_corrupt_once() {
+        let mut dep = RtpH264Depacketizer::new();
+        assert!(
+            dep.push(&rtp(&[0x7E, 0x00], true, 1, 10)).unwrap().is_none(),
+            "reserved NAL with marker emits no bytes"
+        );
+
+        let au = dep
+            .push(&rtp(&[0x41, 0xA0], true, 2, 11))
+            .unwrap()
+            .expect("next non-IDR emits");
+        assert!(au.corrupt, "discontinuity must carry into the next non-IDR AU");
+
+        let au = dep
+            .push(&rtp(&[0x41, 0xA0], true, 3, 12))
+            .unwrap()
+            .expect("following non-IDR emits");
+        assert!(!au.corrupt, "discontinuity is represented once");
+    }
+
+    #[test]
+    fn empty_corrupt_emit_does_not_taint_a_fresh_idr() {
+        let mut dep = RtpH264Depacketizer::new();
+        assert!(dep.push(&rtp(&[0x7E, 0x00], true, 1, 10)).unwrap().is_none());
+        let es = hero13_es();
+        let pes = pes_video(Some(90_000), &es);
+        let au = dep
+            .push(&rtp(&pes, true, 2, 11))
+            .unwrap()
+            .expect("fresh PES IDR emits");
+        assert_hero13_picture(&au, &es, 90_000);
+    }
+
+    #[test]
+    fn timestamp_change_discards_stale_bytes_and_marks_next_non_idr() {
+        let mut dep = RtpH264Depacketizer::new();
+        assert!(dep.push(&rtp(&[0x41, 0xAA], false, 1, 10)).unwrap().is_none());
+        let au = dep
+            .push(&rtp(&[0x41, 0xBB], true, 2, 11))
+            .unwrap()
+            .expect("new timestamp emits");
+        assert_eq!(au.data, [0, 0, 0, 1, 0x41, 0xBB]);
+        assert!(au.corrupt);
+    }
+
+    #[test]
+    fn orphan_fu_continuation_timestamp_change_does_not_taint_fresh_idrs() {
+        let mut dep = RtpH264Depacketizer::new();
+        // Continuation with no start fragment: marker stays clear, so nothing
+        // is buffered, but the picture is already marked corrupt.
+        let orphan = rtp(&[0x7C, 0x05, 0x11, 0x22], false, 1, 100);
+        assert!(dep.push(&orphan).unwrap().is_none());
+
+        let es = hero13_es();
+        let pes = pes_video(Some(180_000), &es);
+        let au = dep
+            .push(&rtp(&pes, true, 2, 200))
+            .unwrap()
+            .expect("fresh PES IDR emits");
+        assert_hero13_picture(&au, &es, 180_000);
+
+        let au = dep
+            .push(&rtp(&[0x65, 0xB8, 0x00], true, 3, 300))
+            .unwrap()
+            .expect("non-PES IDR emits");
+        assert_eq!(au.data, [0, 0, 0, 1, 0x65, 0xB8, 0x00]);
+        assert!(au.is_idr);
+        assert!(!au.corrupt);
+        assert_eq!(au.pts_90k, Some(300));
+    }
+
 }

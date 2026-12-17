@@ -68,12 +68,15 @@ fn profile_has_chroma_format(profile_idc: u8) -> bool {
 }
 
 fn scaling_list(reader: &mut BitReader<'_>, size: usize) -> Result<(), Error> {
-    let mut last_scale = 8i32;
-    let mut next_scale = 8i32;
+    let mut last_scale = 8i64;
+    let mut next_scale = 8i64;
     for _ in 0..size {
         if next_scale != 0 {
-            let delta = reader.se()?;
-            next_scale = (last_scale + delta + 256) % 256;
+            let delta = i64::from(reader.se()?);
+            if !(-128..=127).contains(&delta) {
+                return Err(Error::BadSps("scaling list delta"));
+            }
+            next_scale = (last_scale + delta).rem_euclid(256);
         }
         last_scale = if next_scale == 0 { last_scale } else { next_scale };
     }
@@ -351,4 +354,65 @@ mod tests {
         assert_eq!(sps.transfer_characteristics, None);
         assert_eq!(sps.matrix_coefficients, None);
     }
+
+    fn push_ue(bits: &mut Vec<bool>, code: u32) {
+        let value = code + 1;
+        let width = 32 - value.leading_zeros();
+        for _ in 1..width {
+            bits.push(false);
+        }
+        for shift in (0..width).rev() {
+            bits.push(((value >> shift) & 1) != 0);
+        }
+    }
+
+    fn push_se(bits: &mut Vec<bool>, value: i32) {
+        let code = if value > 0 {
+            (2 * value - 1) as u32
+        } else {
+            (-2i64 * i64::from(value)) as u32
+        };
+        push_ue(bits, code);
+    }
+
+    fn pack_bits(bits: &[bool]) -> Vec<u8> {
+        let mut out = vec![0u8; bits.len().div_ceil(8)];
+        for (i, bit) in bits.iter().enumerate() {
+            if *bit {
+                out[i / 8] |= 1 << (7 - (i % 8));
+            }
+        }
+        out
+    }
+
+    fn scaling_list_bytes(first_delta: i32) -> Vec<u8> {
+        let mut bits = Vec::new();
+        push_se(&mut bits, first_delta);
+        for _ in 1..16 {
+            push_se(&mut bits, 0);
+        }
+        pack_bits(&bits)
+    }
+
+    #[test]
+    fn scaling_list_accepts_signed_byte_bounds_with_wrapping() {
+        for delta in [-128, 127] {
+            let bytes = scaling_list_bytes(delta);
+            let mut reader = BitReader::new(&bytes);
+            scaling_list(&mut reader, 16).unwrap_or_else(|err| panic!("delta {delta}: {err}"));
+        }
+    }
+
+    #[test]
+    fn scaling_list_rejects_delta_outside_signed_byte_range() {
+        for delta in [-129, 128, 4096] {
+            let bytes = scaling_list_bytes(delta);
+            let mut reader = BitReader::new(&bytes);
+            assert!(
+                matches!(scaling_list(&mut reader, 16), Err(Error::BadSps("scaling list delta"))),
+                "delta {delta} must be rejected"
+            );
+        }
+    }
+
 }
