@@ -1,0 +1,10 @@
+[package]
+name = "gpcast-pipewire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpcast-frame.workspace = true
+libc.workspace = true
+thiserror.workspace = true

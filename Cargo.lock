@@ -13,6 +13,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpcast-pipewire"
+version = "0.1.0"
+dependencies = [
+ "gpcast-frame",
+ "libc",
+ "thiserror",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
