@@ -207,21 +207,7 @@ impl V4l2Loopback {
             });
         }
 
-        let rc = unsafe { libc::write(self.file.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EAGAIN) {
-                return Err(V4l2Error::WouldBlock);
-            }
-            return Err(V4l2Error::Io(err));
-        }
-        if rc as usize != frame.len() {
-            return Err(V4l2Error::ShortWrite {
-                expected: frame.len(),
-                written: rc.max(0) as usize,
-            });
-        }
-        Ok(())
+        write_complete(frame.len(), || write_once(self.file.as_raw_fd(), frame))
     }
 
     /// Create a POLLPRI watcher for `V4L2_EVENT_PRI_CLIENT_USAGE` on this device.
@@ -232,6 +218,34 @@ impl V4l2Loopback {
         Ok(ClientUsageWatcher {
             file: Arc::clone(&self.file),
         })
+    }
+}
+
+fn write_once(fd: libc::c_int, frame: &[u8]) -> io::Result<usize> {
+    let rc = unsafe { libc::write(fd, frame.as_ptr().cast(), frame.len()) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc as usize)
+    }
+}
+
+fn write_complete(
+    expected: usize,
+    mut write_once: impl FnMut() -> io::Result<usize>,
+) -> Result<(), V4l2Error> {
+    loop {
+        match write_once() {
+            Ok(written) if written == expected => return Ok(()),
+            Ok(written) => {
+                return Err(V4l2Error::ShortWrite { expected, written });
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+            Err(err) if err.raw_os_error() == Some(libc::EAGAIN) => {
+                return Err(V4l2Error::WouldBlock);
+            }
+            Err(err) => return Err(V4l2Error::Io(err)),
+        }
     }
 }
 
@@ -318,6 +332,17 @@ pub fn discover_device() -> Result<Option<PathBuf>, V4l2Error> {
 ///
 /// This is separated from [`discover_device`] so the scan is deterministic and testable.
 pub fn discover_device_in(sysfs_root: &Path, dev_root: &Path) -> io::Result<Option<PathBuf>> {
+    discover_device_in_with(sysfs_root, dev_root, query_loopback_driver, |node_path| {
+        is_virtual_video4linux_node(sysfs_root, node_path)
+    })
+}
+
+fn discover_device_in_with(
+    sysfs_root: &Path,
+    dev_root: &Path,
+    mut query_driver: impl FnMut(&Path) -> Option<bool>,
+    mut is_virtual: impl FnMut(&Path) -> bool,
+) -> io::Result<Option<PathBuf>> {
     let entries = match fs::read_dir(sysfs_root) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -334,22 +359,29 @@ pub fn discover_device_in(sysfs_root: &Path, dev_root: &Path) -> io::Result<Opti
     }
     nodes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    for (_, name, path) in nodes {
+    let mut candidates = Vec::new();
+    for (number, name, path) in nodes {
         let card_name = fs::read_to_string(path.join("name")).unwrap_or_default();
         let named_loopback = is_loopback_name(&card_name);
-        let virtual_node = is_virtual_video4linux_node(sysfs_root, &path);
+        let virtual_node = is_virtual(&path);
         if !named_loopback && !virtual_node {
             continue;
         }
 
         let device_path = dev_root.join(name);
-        match query_loopback_driver(&device_path) {
-            Some(true) => return Ok(Some(device_path)),
-            None if named_loopback => return Ok(Some(device_path)),
-            _ => continue,
+        match query_driver(&device_path) {
+            Some(true) => {}
+            Some(false) => continue,
+            None if named_loopback && virtual_node => {}
+            None => continue,
         }
+        candidates.push((loopback_candidate_rank(&card_name), number, device_path));
     }
-    Ok(None)
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(candidates
+        .into_iter()
+        .next()
+        .map(|(_, _, device_path)| device_path))
 }
 
 fn video_node_number(name: &OsStr) -> Option<u32> {
@@ -394,6 +426,22 @@ fn validate_format(format: PixelFormat) -> Result<(), V4l2Error> {
     }
 }
 
+fn colorimetry_honored(actual: u32, expected: u32) -> bool {
+    actual == expected || actual == 0
+}
+
+fn format_honored(actual: &v4l2_pix_format, info: VideoInfo, pixelformat: u32) -> bool {
+    actual.width == info.width
+        && actual.height == info.height
+        && actual.pixelformat == pixelformat
+        && actual.bytesperline == info.format.primary_stride(info.width)
+        && actual.sizeimage == info.frame_bytes() as u32
+        && colorimetry_honored(actual.colorspace, V4L2_COLORSPACE_REC709)
+        && colorimetry_honored(actual.ycbcr_enc, V4L2_YCBCR_ENC_709)
+        && colorimetry_honored(actual.quantization, V4L2_QUANTIZATION_LIM_RANGE)
+        && colorimetry_honored(actual.xfer_func, V4L2_XFER_FUNC_709)
+}
+
 fn configure_format(fd: libc::c_int, info: VideoInfo) -> Result<(), V4l2Error> {
     let pixelformat = match info.format {
         PixelFormat::Nv12 => V4L2_PIX_FMT_NV12,
@@ -423,16 +471,7 @@ fn configure_format(fd: libc::c_int, info: VideoInfo) -> Result<(), V4l2Error> {
         .map_err(V4l2Error::Io)?;
 
     let actual = unsafe { format.fmt.pix };
-    if actual.width != info.width
-        || actual.height != info.height
-        || actual.pixelformat != pixelformat
-        || actual.bytesperline != info.format.primary_stride(info.width)
-        || actual.sizeimage != info.frame_bytes() as u32
-        || actual.colorspace != V4L2_COLORSPACE_REC709
-        || actual.ycbcr_enc != V4L2_YCBCR_ENC_709
-        || actual.quantization != V4L2_QUANTIZATION_LIM_RANGE
-        || actual.xfer_func != V4L2_XFER_FUNC_709
-    {
+    if !format_honored(&actual, info, pixelformat) {
         return Err(V4l2Error::FormatNotHonored);
     }
     Ok(())
@@ -486,11 +525,28 @@ fn is_absent_device(err: &io::Error) -> bool {
     ) || err.kind() == io::ErrorKind::NotFound
 }
 
+fn is_preferred_camera_name(normalized: &str) -> bool {
+    normalized.starts_with("gopro") || normalized.starts_with("frameline")
+}
+
+fn is_generic_loopback_name(normalized: &str) -> bool {
+    normalized.contains("v4l2loopback") || normalized.starts_with("dummy video device")
+}
+
 fn is_loopback_name(name: &str) -> bool {
     let normalized = name.trim().to_ascii_lowercase();
-    normalized.contains("v4l2loopback")
-        || normalized.starts_with("dummy video device")
-        || normalized.starts_with("gopro")
+    is_preferred_camera_name(&normalized) || is_generic_loopback_name(&normalized)
+}
+
+fn loopback_candidate_rank(name: &str) -> u8 {
+    let normalized = name.trim().to_ascii_lowercase();
+    if is_preferred_camera_name(&normalized) {
+        0
+    } else if is_generic_loopback_name(&normalized) {
+        1
+    } else {
+        2
+    }
 }
 
 #[cfg(test)]
@@ -529,6 +585,133 @@ mod tests {
         assert_eq!(V4L2_PIX_FMT_YUYV, PixelFormat::Yuy2.drm_fourcc());
     }
 
+    fn requested_pix_format(info: VideoInfo) -> v4l2_pix_format {
+        v4l2_pix_format {
+            width: info.width,
+            height: info.height,
+            pixelformat: match info.format {
+                PixelFormat::Nv12 => V4L2_PIX_FMT_NV12,
+                PixelFormat::Yu12 => V4L2_PIX_FMT_YU12,
+                PixelFormat::Yuy2 => V4L2_PIX_FMT_YUYV,
+                PixelFormat::Bgrx => unreachable!("unsupported format test helper"),
+            },
+            field: V4L2_FIELD_NONE,
+            bytesperline: info.format.primary_stride(info.width),
+            sizeimage: info.frame_bytes() as u32,
+            colorspace: V4L2_COLORSPACE_REC709,
+            priv_: V4L2_PIX_FMT_PRIV_MAGIC,
+            flags: 0,
+            ycbcr_enc: V4L2_YCBCR_ENC_709,
+            quantization: V4L2_QUANTIZATION_LIM_RANGE,
+            xfer_func: V4L2_XFER_FUNC_709,
+        }
+    }
+
+    fn modified(
+        mut actual: v4l2_pix_format,
+        change: impl FnOnce(&mut v4l2_pix_format),
+    ) -> v4l2_pix_format {
+        change(&mut actual);
+        actual
+    }
+
+    #[test]
+    fn format_validation_accepts_exact_and_zeroed_colorimetry() {
+        for pixel_format in [PixelFormat::Nv12, PixelFormat::Yu12, PixelFormat::Yuy2] {
+            let mut info = VideoInfo::default_nv12_1080p();
+            info.format = pixel_format;
+            let exact = requested_pix_format(info);
+            assert!(format_honored(&exact, info, exact.pixelformat));
+
+            let zeroed = v4l2_pix_format {
+                colorspace: 0,
+                ycbcr_enc: 0,
+                quantization: 0,
+                xfer_func: 0,
+                ..exact
+            };
+            assert!(format_honored(&zeroed, info, exact.pixelformat));
+
+            let mixed = v4l2_pix_format {
+                colorspace: 0,
+                quantization: 0,
+                ..exact
+            };
+            assert!(format_honored(&mixed, info, exact.pixelformat));
+        }
+    }
+
+    #[test]
+    fn format_validation_strictly_rejects_wrong_core_fields() {
+        let info = VideoInfo::default_nv12_1080p();
+        let exact = requested_pix_format(info);
+        for actual in [
+            modified(exact, |actual| actual.width += 1),
+            modified(exact, |actual| actual.height += 1),
+            modified(exact, |actual| actual.pixelformat = V4L2_PIX_FMT_YU12),
+            modified(exact, |actual| actual.bytesperline += 1),
+            modified(exact, |actual| actual.sizeimage += 1),
+        ] {
+            assert!(!format_honored(&actual, info, exact.pixelformat));
+        }
+    }
+
+    #[test]
+    fn format_validation_rejects_wrong_nonzero_colorimetry() {
+        let info = VideoInfo::default_nv12_1080p();
+        let exact = requested_pix_format(info);
+        for actual in [
+            modified(exact, |actual| actual.colorspace = 99),
+            modified(exact, |actual| actual.ycbcr_enc = 99),
+            modified(exact, |actual| actual.quantization = 99),
+            modified(exact, |actual| actual.xfer_func = 99),
+        ] {
+            assert!(!format_honored(&actual, info, exact.pixelformat));
+        }
+    }
+
+    #[test]
+    fn interrupted_write_is_retried_until_frame_completes() {
+        let mut calls = 0;
+        let result = write_complete(8, || {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::from_raw_os_error(libc::EINTR))
+            } else {
+                Ok(8)
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn write_preserves_wouldblock_short_write_and_io_errors() {
+        let mut calls = 0;
+        let result = write_complete(8, || {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::from_raw_os_error(libc::EINTR))
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EAGAIN))
+            }
+        });
+        assert!(matches!(result, Err(V4l2Error::WouldBlock)));
+        assert_eq!(calls, 2);
+
+        assert!(matches!(
+            write_complete(8, || Ok(7)),
+            Err(V4l2Error::ShortWrite {
+                expected: 8,
+                written: 7
+            })
+        ));
+        assert!(matches!(
+            write_complete(8, || Err(io::Error::from_raw_os_error(libc::ENOSPC))),
+            Err(V4l2Error::Io(err)) if err.raw_os_error() == Some(libc::ENOSPC)
+        ));
+    }
+
     #[test]
     fn missing_explicit_device_is_gracefully_none() {
         let missing = Path::new("/dev/frameline-v4l2-device-that-should-not-exist");
@@ -546,14 +729,110 @@ mod tests {
         );
     }
 
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new(test_name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "frameline-v4l2-{test_name}-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temporary test root");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn discovery_tree(test_name: &str) -> (TempTree, PathBuf, PathBuf) {
+        let tree = TempTree::new(test_name);
+        let sysfs = tree.path().join("sysfs");
+        let dev = tree.path().join("dev");
+        fs::create_dir_all(&sysfs).expect("create sysfs root");
+        fs::create_dir_all(&dev).expect("create device root");
+        (tree, sysfs, dev)
+    }
+
+    fn video_card(sysfs_root: &Path, number: u32, card: &str) {
+        let node = sysfs_root.join(format!("video{number}"));
+        fs::create_dir_all(&node).expect("create video node");
+        fs::write(node.join("name"), card).expect("write card label");
+    }
+
     #[test]
-    fn sysfs_discovery_matches_loopback_name() {
+    fn preferred_labels_outrank_earlier_obs_and_generic_loopbacks() {
+        let (_tree, sysfs, dev) = discovery_tree("preferred_ranking");
+        video_card(&sysfs, 0, "OBS Virtual Camera");
+        video_card(&sysfs, 2, "v4l2loopback");
+        video_card(&sysfs, 4, "Frameline Virtual Camera");
+        video_card(&sysfs, 7, "GoPro HERO13 Black");
+        video_card(&sysfs, 9, "Dummy video device (0x0000)");
+
+        let scan = || {
+            discover_device_in_with(&sysfs, &dev, |_| Some(true), |_| true).expect("fixture scan")
+        };
+        assert_eq!(scan(), Some(dev.join("video4")));
+        fs::remove_dir_all(sysfs.join("video4")).expect("remove frameline fixture");
+        assert_eq!(scan(), Some(dev.join("video7")));
+    }
+
+    #[test]
+    fn unverified_nonvirtual_preferred_label_is_rejected() {
+        let (_tree, sysfs, dev) = discovery_tree("unverified_nonvirtual");
+        video_card(&sysfs, 3, "GoPro HERO13 Black");
+        assert_eq!(
+            discover_device_in_with(&sysfs, &dev, |_| None, |_| false).expect("fixture scan"),
+            None
+        );
+    }
+
+    #[test]
+    fn unverified_virtual_loopback_label_can_be_used() {
+        let (_tree, sysfs, dev) = discovery_tree("unverified_virtual");
+        video_card(&sysfs, 5, "Dummy video device (0x0000)");
+        assert_eq!(
+            discover_device_in_with(&sysfs, &dev, |_| None, |_| true).expect("fixture scan"),
+            Some(dev.join("video5"))
+        );
+    }
+
+    #[test]
+    fn verified_non_loopback_is_rejected_even_with_preferred_label() {
+        let (_tree, sysfs, dev) = discovery_tree("verified_non_loopback");
+        video_card(&sysfs, 1, "Frameline Virtual Camera");
+        assert_eq!(
+            discover_device_in_with(&sysfs, &dev, |_| Some(false), |_| true).expect("fixture scan"),
+            None
+        );
+    }
+
+    #[test]
+    fn verified_obs_virtual_camera_is_usable_when_no_preferred_camera_exists() {
+        let (_tree, sysfs, dev) = discovery_tree("verified_obs");
+        video_card(&sysfs, 0, "OBS Virtual Camera");
+        assert_eq!(
+            discover_device_in_with(&sysfs, &dev, |_| Some(true), |_| true).expect("fixture scan"),
+            Some(dev.join("video0"))
+        );
+    }
+
+    #[test]
+    fn unverified_fixture_is_not_returned_without_virtual_sysfs_proof() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sysfs/video4linux");
-        let dev_root = Path::new("/dev");
-        let discovered = discover_device_in(&root, dev_root)
-            .expect("fixture scan")
-            .expect("fixture contains a loopback node");
-        assert_eq!(discovered, PathBuf::from("/dev/video2"));
+        let tree = TempTree::new("unverified_fixture");
+        let dev = tree.path().join("dev");
+        fs::create_dir_all(&dev).expect("create empty device root");
+        assert_eq!(discover_device_in(&root, &dev).expect("fixture scan"), None);
     }
 
     #[test]
@@ -562,7 +841,16 @@ mod tests {
         assert!(is_loopback_name("Dummy video device (0x0000)"));
         assert!(is_loopback_name("GoPro"));
         assert!(is_loopback_name("GoPro HERO13 Black"));
+        assert!(is_loopback_name("Frameline Virtual Camera"));
+        assert!(!is_loopback_name("OBS Virtual Camera"));
         assert!(!is_loopback_name("USB Video Camera"));
+        assert!(
+            loopback_candidate_rank("GoPro HERO13 Black") < loopback_candidate_rank("v4l2loopback")
+        );
+        assert!(
+            loopback_candidate_rank("Frameline Virtual Camera")
+                < loopback_candidate_rank("Dummy video device (0x0000)")
+        );
     }
 
     #[test]

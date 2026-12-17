@@ -271,6 +271,11 @@ static const struct pw_stream_events stream_events = {
     .process = on_process,
 };
 
+int frameline_pw_error(const struct camera *c)
+{
+    return atomic_load(&c->error);
+}
+
 uint32_t frameline_pw_consumers(const struct camera *c)
 {
     return atomic_load(&c->consumers);
@@ -418,6 +423,21 @@ int frameline_pw_open(struct camera **out, const uint8_t *initial, size_t frame_
     }
     *out = c;
     return 0;
+}
+
+struct camera *frameline_pw_test_error_camera(int error)
+{
+    struct camera *c = calloc(1, sizeof(*c));
+    if (!c)
+        return NULL;
+    if (pthread_mutex_init(&c->lock, NULL) != 0) {
+        free(c);
+        return NULL;
+    }
+    spa_list_init(&c->links);
+    c->node_id = PW_ID_ANY;
+    atomic_store(&c->error, error);
+    return c;
 }
 
 bool frameline_pw_check_errno(void)
