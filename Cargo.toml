@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/gpcast-frame",
     "crates/gpcast-ts",
+    "crates/gpcast-proto",
 ]
 
 [workspace.package]

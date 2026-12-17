@@ -13,6 +13,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpcast-proto"
+version = "0.1.0"
+dependencies = [
+ "gpcast-frame",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "gpcast-ts"
 version = "0.1.0"
 dependencies = [
