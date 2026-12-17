@@ -73,6 +73,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpcastd"
+version = "0.1.0"
+dependencies = [
+ "gpcast-frame",
+ "gpcast-media",
+ "gpcast-pipewire",
+ "gpcast-proto",
+ "gpcast-ts",
+ "gpcast-v4l2",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
