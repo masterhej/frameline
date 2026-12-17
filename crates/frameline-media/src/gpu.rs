@@ -33,15 +33,24 @@ impl Gpu {
         })
     }
 
-    fn discrete_amd(&self) -> bool {
-        // Navi 23 can be runtime suspended with no readable memory counter.
-        // Cezanne and Renoir have configurable UMA reservations.
-        self.vendor == 0x1002
-            && match self.device {
-                0x73ff | 0x73df | 0x73ef => true,
-                0x1638 | 0x1636 | 0x164c => false,
-                _ => self.vram_bytes >= 2 << 30,
+    fn rank(&self) -> (u8, u64) {
+        // A suspended card may have no readable VRAM counter. Conversely,
+        // Cezanne and Renoir can reserve several GiB of shared system RAM.
+        let discrete = match (self.vendor, self.device) {
+            (0x1002, 0x1638 | 0x1636 | 0x164c) => false,
+            (0x1002, 0x73ff | 0x73df | 0x73ef) | (0x10de, _) => true,
+            (0x8086, 0x4905..=0x4909 | 0x5690..=0x56bf | 0xe202..=0xe22f) => true,
+            _ => self.vram_bytes >= 2 << 30,
+        };
+        if discrete {
+            (3, self.vram_bytes)
+        } else {
+            match self.vendor {
+                0x1002 => (2, 0),
+                0x8086 => (1, 0),
+                _ => (0, 0),
             }
+        }
     }
 }
 
@@ -60,7 +69,17 @@ impl GpuSelector {
     }
 
     pub fn select(&self) -> io::Result<Option<Gpu>> {
-        self.choose(Self::enumerate()?)
+        let mut gpus = Self::enumerate()?;
+        if self.drm_device.is_none() {
+            gpus.retain(|gpu| {
+                fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&gpu.render_node)
+                    .is_ok()
+            });
+        }
+        self.choose(gpus)
     }
 
     fn choose(&self, gpus: Vec<Gpu>) -> io::Result<Option<Gpu>> {
@@ -72,10 +91,11 @@ impl GpuSelector {
                 .map(Some)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown DRM render node"));
         }
-        Ok(gpus
-            .into_iter()
-            .filter(Gpu::discrete_amd)
-            .max_by_key(|gpu| (gpu.device == 0x73ff, gpu.vram_bytes)))
+        Ok(gpus.into_iter().max_by(|a, b| {
+            a.rank()
+                .cmp(&b.rank())
+                .then_with(|| b.pci_address.cmp(&a.pci_address))
+        }))
     }
 }
 
@@ -102,11 +122,38 @@ mod tests {
         let gpus = vec![apu.clone(), navi.clone()];
         let auto = GpuSelector::default();
         assert_eq!(auto.choose(gpus.clone()).unwrap(), Some(navi));
-        assert_eq!(auto.choose(vec![apu.clone()]).unwrap(), None);
+        assert_eq!(auto.choose(vec![apu.clone()]).unwrap(), Some(apu.clone()));
         let manual = GpuSelector {
             drm_device: Some(apu.render_node.clone()),
         };
         assert_eq!(manual.choose(gpus).unwrap(), Some(apu));
+    }
+
+    #[test]
+    fn ranks_discrete_by_memory_then_integrated_across_vendors() {
+        let gpu = |vendor, device, vram_bytes| Gpu {
+            render_node: format!("renderD{device}").into(),
+            pci_address: format!("0000:01:{device:02x}.0"),
+            vendor,
+            device,
+            vram_bytes,
+        };
+        let mut nodes = Vec::new();
+        for candidate in [
+            gpu(0x1234, 1, 0),
+            gpu(0x8086, 2, 0),
+            gpu(0x1002, 0x1636, 8 << 30),
+            gpu(0x10de, 3, 0),
+            gpu(0x1002, 0x73ff, 4 << 30),
+            gpu(0x8086, 0x56a0, 8 << 30),
+            gpu(0x10de, 4, 16 << 30),
+        ] {
+            nodes.insert(0, candidate.clone());
+            assert_eq!(
+                GpuSelector::default().choose(nodes.clone()).unwrap(),
+                Some(candidate)
+            );
+        }
     }
 
     #[test]
@@ -125,13 +172,13 @@ mod tests {
             );
             assert!(gpu.pci_address.contains(':'));
         }
-        if gpus
-            .iter()
-            .any(|g| (g.vendor, g.device) == (0x1002, 0x73ff))
-        {
-            assert_eq!(
-                GpuSelector::default().choose(gpus).unwrap().unwrap().device,
-                0x73ff
+        if let Some(gpu) = GpuSelector::default().select().unwrap() {
+            assert!(
+                fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open(gpu.render_node)
+                    .is_ok()
             );
         }
     }

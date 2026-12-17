@@ -9,20 +9,10 @@ fn run(cmd: &mut Command) -> String {
 
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let shader = "../../shaders/grade.comp";
-    println!("cargo:rerun-if-changed={shader}");
-    // Use the StorageBuffer storage class so only storageBuffer8BitAccess
-    // is needed for byte loads and stores.
-    run(Command::new("glslc")
-        .args([
-            "-O",
-            "--target-env=vulkan1.2",
-            "-fshader-stage=compute",
-            shader,
-            "-o",
-        ])
-        .arg(out.join("grade.spv")));
-
+    println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=AR");
+    let cc = env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let ar = env::var_os("AR").unwrap_or_else(|| "ar".into());
     let mut packages = vec!["libavcodec", "libavutil", "libva", "libva-drm"];
     let mut sources = vec!["decode_va"];
     println!("cargo:rustc-check-cfg=cfg(has_vulkan)");
@@ -35,36 +25,63 @@ fn main() {
         .unwrap();
     let mut bundled = false;
     if vulkan.status.success() {
-        let headers = Command::new("gcc")
+        let headers = Command::new(&cc)
             .args(String::from_utf8_lossy(&vulkan.stdout).split_whitespace())
             .args(["-E", "-dM", "-x", "c", "-include", "vulkan/vulkan.h", "-"])
             .output()
             .unwrap();
+        let macros = String::from_utf8_lossy(&headers.stdout);
         bundled = !headers.status.success()
-            || !String::from_utf8_lossy(&headers.stdout).contains("#define VK_API_VERSION_1_4 ");
+            || !macros.contains("#define VK_API_VERSION_1_2 ")
+            || !macros.contains("#define VK_EXT_physical_device_drm ");
         if bundled {
             for header in ["vulkan.h", "vulkan_core.h", "vk_platform.h"] {
                 println!("cargo:rerun-if-changed=ffi/include/vulkan/{header}");
             }
         }
-        packages.push("vulkan");
-        sources.push("vk_grade");
-        println!("cargo:rustc-cfg=has_vulkan");
+        let shader = "../../shaders/grade.comp";
+        println!("cargo:rerun-if-changed={shader}");
+        println!("cargo:rerun-if-env-changed=PATH");
+        // Use the StorageBuffer storage class so only storageBuffer8BitAccess
+        // is needed for byte loads and stores.
+        let shader_status = Command::new("glslc")
+            .args([
+                "-O",
+                "--target-env=vulkan1.2",
+                "-fshader-stage=compute",
+                shader,
+                "-o",
+            ])
+            .arg(out.join("grade.spv"))
+            .status();
+        match shader_status {
+            Ok(status) if status.success() => {
+                packages.push("vulkan");
+                sources.push("vk_grade");
+                println!("cargo:rustc-cfg=has_vulkan");
+            }
+            Ok(status) => {
+                println!("cargo:warning=glslc failed ({status}), building CPU grader only")
+            }
+            Err(err) => {
+                println!("cargo:warning=glslc unavailable ({err}), building CPU grader only")
+            }
+        }
     } else {
         println!("cargo:warning=Vulkan loader unavailable, building CPU grader only");
     }
     let flags = run(Command::new("pkg-config").arg("--cflags").args(&packages));
-    let mut archive = Command::new("ar");
+    let mut archive = Command::new(ar);
     archive.arg("crs").arg(out.join("libframeline_media_ffi.a"));
     for name in sources {
         let src = format!("ffi/{name}.c");
         let obj = out.join(format!("{name}.o"));
         println!("cargo:rerun-if-changed={src}");
-        let mut gcc = Command::new("gcc");
+        let mut compiler = Command::new(&cc);
         if bundled && name == "vk_grade" {
-            gcc.arg("-Iffi/include");
+            compiler.arg("-Iffi/include");
         }
-        run(gcc
+        run(compiler
             .args(["-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra"])
             .args(flags.split_whitespace())
             .args(["-c", &src, "-o"])
