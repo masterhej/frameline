@@ -55,6 +55,7 @@ unsafe extern "C" {
     fn pw_init(argc: *mut c_int, argv: *mut *mut *mut c_char);
     fn frameline_pw_open(out: *mut *mut c_void, initial: *const u8, frame_bytes: usize) -> c_int;
     fn frameline_pw_close(camera: *mut c_void);
+    fn frameline_pw_error(camera: *const c_void) -> c_int;
     fn frameline_pw_consumers(camera: *const c_void) -> u32;
     fn frameline_pw_push(camera: *mut c_void, bytes: *const u8, pts: i64, slate: bool) -> c_int;
 }
@@ -131,6 +132,12 @@ impl PipeWireCamera {
         // SAFETY: The atomic counter lives for the full handle lifetime.
         unsafe { frameline_pw_consumers(self.native.as_ptr()) as usize }
     }
+
+    /// Inspect the stream's native error state without submitting a frame.
+    pub fn check_health(&self) -> Result<(), CameraError> {
+        // SAFETY: The atomic error lives for the full handle lifetime.
+        check(unsafe { frameline_pw_error(self.native.as_ptr()) })
+    }
 }
 
 impl Drop for PipeWireCamera {
@@ -150,6 +157,27 @@ mod tests {
         fn frameline_pw_check_links() -> bool;
         fn frameline_pw_check_handoff(live: *const u8, privacy: *const u8) -> bool;
         fn frameline_pw_check_errno() -> bool;
+        fn frameline_pw_test_error_camera(error: c_int) -> *mut c_void;
+    }
+
+    fn test_error_camera(error: c_int) -> PipeWireCamera {
+        // SAFETY: The shim allocates a camera that close can tear down normally.
+        let native = unsafe { frameline_pw_test_error_camera(error) };
+        PipeWireCamera {
+            native: NonNull::new(native).expect("test camera allocation failed"),
+            slates: Arc::new(Slates::default()),
+        }
+    }
+
+    #[test]
+    fn health_check_reports_native_error_without_submitting() {
+        assert!(test_error_camera(0).check_health().is_ok());
+        for error in [libc::EPIPE, libc::ENOMEM] {
+            assert!(matches!(
+                test_error_camera(-error).check_health(),
+                Err(CameraError::PipeWire(err)) if err.raw_os_error() == Some(error)
+            ));
+        }
     }
 
     #[test]
@@ -249,6 +277,7 @@ mod tests {
             Err(err) => panic!("{err}"),
         };
         let _ = camera.consumer_count();
+        camera.check_health().unwrap();
         let frame = camera.slates.get(SlateKind::Waking);
         camera
             .push_nv12_frame(frame, frameline_frame::monotonic_ns())
