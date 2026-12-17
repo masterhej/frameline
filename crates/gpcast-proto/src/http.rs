@@ -29,9 +29,11 @@ impl BlockingHttpClient {
             camera_ip,
             port: 8080,
             local_ip,
-            connect_timeout: Duration::from_secs(2),
-            read_timeout: Duration::from_secs(3),
-            write_timeout: Duration::from_secs(2),
+            // Cold HERO13 Black `/gopro/webcam/start` after `/exit` takes 3.1–4.2s
+            // and was hitting SO_RCVTIMEO (EAGAIN) at the previous 3s read timeout.
+            connect_timeout: Duration::from_secs(3),
+            read_timeout: Duration::from_secs(8),
+            write_timeout: Duration::from_secs(3),
         }
     }
 

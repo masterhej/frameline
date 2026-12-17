@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use gpcast_frame::{AntiFlicker, StreamProtocol, WebcamFov, WebcamRes};
-use gpcast_proto::{GoProClient, HyperSmooth};
+use gpcast_proto::{Error, GoProClient, HyperSmooth};
 
 struct MockServer {
     addr: SocketAddrV4,
@@ -287,5 +287,61 @@ fn control_and_setting_paths_are_exact() {
             "GET /gopro/webcam/preview HTTP/1.1",
             "GET /gp/gpControl/command/system/sleep HTTP/1.1",
         ]
+    );
+}
+
+fn hero13_unsupported_anti_flicker() -> String {
+    json_response(
+        500,
+        "Internal Server Error",
+        "{\"error\":4,\"option_id\":2,\"setting_id\":134,\"supported_options\":[{\"display_name\":\"NTSC\",\"id\":0},{\"display_name\":\"PAL\",\"id\":1}]}",
+    )
+}
+
+#[test]
+fn hero13_anti_flicker_error_four_falls_back_hz60_to_ntsc_and_hz50_to_pal() {
+    let server = spawn_mock(4, |request| {
+        let path = request.split_whitespace().nth(1).unwrap();
+        match path {
+            "/gopro/camera/setting?setting=134&option=2"
+            | "/gopro/camera/setting?setting=134&option=3" => hero13_unsupported_anti_flicker(),
+            "/gopro/camera/setting?setting=134&option=0"
+            | "/gopro/camera/setting?setting=134&option=1" => ok_json("{\"error\":0}"),
+            _ => json_response(404, "Not Found", "{\"error\":1}"),
+        }
+    });
+
+    let client = client(&server);
+    client.set_anti_flicker(AntiFlicker::Hz60).unwrap();
+    client.set_anti_flicker(AntiFlicker::Hz50).unwrap();
+
+    assert_eq!(
+        request_lines(&server.finish()),
+        [
+            "GET /gopro/camera/setting?setting=134&option=2 HTTP/1.1",
+            "GET /gopro/camera/setting?setting=134&option=0 HTTP/1.1",
+            "GET /gopro/camera/setting?setting=134&option=3 HTTP/1.1",
+            "GET /gopro/camera/setting?setting=134&option=1 HTTP/1.1",
+        ]
+    );
+}
+
+#[test]
+fn anti_flicker_non_cannot_capture_error_is_not_retried() {
+    let server = spawn_mock(1, |_| {
+        json_response(500, "Internal Server Error", "{\"error\":2}")
+    });
+
+    let err = client(&server)
+        .set_anti_flicker(AntiFlicker::Hz60)
+        .expect_err("non-4 setting errors must propagate");
+    match err {
+        Error::CameraCommand { error, .. } => assert_eq!(error, 2),
+        other => panic!("expected CameraCommand, got {other:?}"),
+    }
+
+    assert_eq!(
+        request_lines(&server.finish()),
+        ["GET /gopro/camera/setting?setting=134&option=2 HTTP/1.1"]
     );
 }

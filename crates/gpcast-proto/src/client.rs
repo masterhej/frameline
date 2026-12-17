@@ -132,11 +132,29 @@ impl GoProClient {
     }
 
     /// Anti-flicker is Open GoPro setting 134.
+    ///
+    /// HERO11/12 accept `option=2` (60 Hz) and `option=3` (50 Hz). HERO13 Black
+    /// reports those as unsupported (`error=4`, `ERR_CANNOT_CAPTURE`) and only
+    /// accepts NTSC (`0`) or PAL (`1`). On that error, retry the matching legacy
+    /// option once.
     pub fn set_anti_flicker(&self, mode: AntiFlicker) -> Result<()> {
+        match self.set_anti_flicker_option(mode.open_gopro_code()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.is_err_cannot_capture() => {
+                let fallback = match mode {
+                    AntiFlicker::Hz60 => 0,
+                    AntiFlicker::Hz50 => 1,
+                };
+                self.set_anti_flicker_option(fallback)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn set_anti_flicker_option(&self, option: u8) -> Result<()> {
         self.request_json(&format!(
-            "/gopro/camera/setting?setting={}&option={}",
-            SETTING_ANTI_FLICKER,
-            mode.open_gopro_code()
+            "/gopro/camera/setting?setting={}&option={option}",
+            SETTING_ANTI_FLICKER
         ))?;
         Ok(())
     }
