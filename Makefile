@@ -3,10 +3,10 @@
 all: build obs
 
 build:
-	cargo build --release --workspace
+	cargo build --release --locked --workspace
 
 test:
-	cargo test --workspace
+	cargo test --locked --workspace
 
 obs:
 	$(MAKE) -C obs

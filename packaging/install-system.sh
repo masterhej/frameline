@@ -1,33 +1,56 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 set -euo pipefail
+export PATH='/usr/sbin:/usr/bin:/sbin:/bin'
+umask 022
 
-if [[ "${EUID}" -ne 0 ]]; then
-  echo "Run as root: sudo $0 (or pkexec $0)" >&2
+if (( EUID != 0 )); then
+  echo "Run the trusted system installer as root." >&2
   exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Only an administrator bootstraps this helper. Never load adjacent bundle
+# files, user settings or user-session binaries from the privileged process.
+HELPER_DIR=/usr/local/libexec/frameline
+HELPER="${HELPER_DIR}/install-system.sh"
+for dir in /usr /usr/local /usr/local/libexec "${HELPER_DIR}"; do
+  if [[ -L "$dir" ]]; then
+    echo "Refusing symlink in system helper directory path: $dir" >&2
+    exit 1
+  fi
+  [[ -e "$dir" ]] || continue
+  mode="$(stat -c %a -- "$dir")"
+  mask=022
+  if [[ "$dir" == /usr/local ]]; then
+    # Debian permits the staff group to maintain /usr/local.
+    group="$(stat -c %G -- "$dir")"
+    if [[ "$group" != root && "$group" != staff ]]; then
+      echo "Unsafe group for $dir: $group" >&2
+      exit 1
+    fi
+    mask=002
+  fi
+  if [[ ! -d "$dir" || ! -O "$dir" ]] || (( 8#$mode & mask )); then
+    echo "Unsafe system helper directory: $dir" >&2
+    exit 1
+  fi
+done
+install -d -o root -g root -m 0755 "${HELPER_DIR}"
+if [[ -L "$HELPER" ]]; then
+  echo "Refusing symlink at system helper path: $HELPER" >&2
+  exit 1
+fi
+if [[ -e "$HELPER" ]]; then
+  mode="$(stat -c %a -- "$HELPER")"
+  if [[ ! -f "$HELPER" || ! -O "$HELPER" ]] || (( 8#$mode & 022 )); then
+    echo "Unsafe system helper: $HELPER" >&2
+    exit 1
+  fi
+fi
+if [[ ! "${BASH_SOURCE[0]}" -ef "${HELPER}" ]]; then
+  install -T -o root -g root -m 0755 -- "${BASH_SOURCE[0]}" "${HELPER}"
+fi
+cd /
 KERNEL_REL="$(uname -r)"
-
-TARGET_USER=""
-if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-  TARGET_USER="${SUDO_USER}"
-elif [[ -n "${PKEXEC_UID:-}" && "${PKEXEC_UID}" != "0" ]]; then
-  TARGET_USER="$(getent passwd "${PKEXEC_UID}" | cut -d: -f1 || true)"
-fi
-
-TARGET_UID=""
-TARGET_HOME=""
-RUNTIME_DIR=""
-FRAMELINE_BIN=""
-FRAMELINED_BIN=""
-if [[ -n "${TARGET_USER}" && "${TARGET_USER}" != "root" ]]; then
-  TARGET_UID="$(id -u "${TARGET_USER}")"
-  TARGET_HOME="$(getent passwd "${TARGET_USER}" | cut -d: -f6)"
-  RUNTIME_DIR="/run/user/${TARGET_UID}"
-  FRAMELINE_BIN="$(command -v frameline || echo "${TARGET_HOME}/.local/bin/frameline")"
-  FRAMELINED_BIN="$(command -v framelined || echo "${TARGET_HOME}/.local/bin/framelined")"
-fi
 
 install_v4l2loopback() {
   if modinfo v4l2loopback >/dev/null 2>&1; then
@@ -65,49 +88,45 @@ install_v4l2loopback
 
 echo "==> 2. Configuring persistent v4l2loopback options and boot autoload..."
 install -d -m 755 /etc/modprobe.d /etc/modules-load.d
-cat > /etc/modprobe.d/frameline.conf <<'EOF'
-options v4l2loopback devices=1 exclusive_caps=1 card_label="GoPro HERO13 Black" max_buffers=4
+# Respect distribution and administrator options, including other virtual cameras.
+reload=0
+options="$(modprobe -c | awk '$1 == "options" && $2 == "v4l2loopback"')"
+shopt -s nullglob
+virtual_devices=(/sys/devices/virtual/video4linux/video*)
+shopt -u nullglob
+if [[ -e /etc/modprobe.d/frameline.conf || -n "$options" ]] ||
+   (( ${#virtual_devices[@]} > 1 )); then
+  echo "Preserving existing v4l2loopback setup. Check camera labels and exclusive_caps if needed."
+else
+  cat > /etc/modprobe.d/frameline.conf <<'EOF'
+options v4l2loopback devices=2 exclusive_caps=1,1 card_label="GoPro HERO13 Black,Virtual Camera" max_buffers=4
 EOF
-chmod 644 /etc/modprobe.d/frameline.conf
-
-cat > /etc/modules-load.d/frameline.conf <<'EOF'
-v4l2loopback
-EOF
-chmod 644 /etc/modules-load.d/frameline.conf
-
-STOPPED_FOR_RELOAD=0
-if lsmod | awk '{print $1}' | grep -qx v4l2loopback; then
-  if [[ -n "${RUNTIME_DIR}" && -S "${RUNTIME_DIR}/frameline.sock" && -x "${FRAMELINE_BIN}" ]]; then
-    echo "==> Stopping framelined briefly to reload v4l2loopback with GoPro label..."
-    su -s /bin/sh "${TARGET_USER}" -c "XDG_RUNTIME_DIR='${RUNTIME_DIR}' '${FRAMELINE_BIN}' stop" >/dev/null 2>&1 || true
-    STOPPED_FOR_RELOAD=1
-    sleep 1
-  fi
-  modprobe -r v4l2loopback || true
+  chmod 644 /etc/modprobe.d/frameline.conf
+  reload=1
+fi
+if [[ ! -e /etc/modules-load.d/frameline.conf ]]; then
+  printf '%s\n' v4l2loopback > /etc/modules-load.d/frameline.conf
+  chmod 644 /etc/modules-load.d/frameline.conf
 fi
 
 echo "==> 3. Loading v4l2loopback kernel module..."
+busy=0
+if (( reload )) && [[ -d /sys/module/v4l2loopback ]] && ! modprobe -r v4l2loopback; then
+  echo "WARNING: v4l2loopback could not be unloaded. A device may be busy. Close camera apps and reboot to apply the new options." >&2
+  busy=1
+fi
 modprobe v4l2loopback
 
 echo "==> 4. Installing GoPro USB udev rule..."
-install -Dm644 "${SCRIPT_DIR}/99-frameline.rules" /etc/udev/rules.d/99-frameline.rules
+install -d -m 755 /etc/udev/rules.d
+cat > /etc/udev/rules.d/99-frameline.rules <<'EOF'
+# Disable USB autosuspend for GoPro cameras so webcam streaming is not suspended.
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="2672", TEST=="power/control", ATTR{power/control}="on"
+EOF
+chmod 644 /etc/udev/rules.d/99-frameline.rules
 udevadm control --reload-rules
-udevadm trigger --subsystem-match=usb --attr-match=idVendor=2672 || true
+udevadm trigger --subsystem-match=usb --attr-match=idVendor=2672
 
-if [[ -n "${TARGET_USER}" ]]; then
-  for grp in video render; do
-    if getent group "${grp}" >/dev/null 2>&1 && ! id -nG "${TARGET_USER}" | tr ' ' '\n' | grep -qx "${grp}"; then
-      echo "==> Adding ${TARGET_USER} to ${grp} group..."
-      usermod -aG "${grp}" "${TARGET_USER}" || true
-    fi
-  done
-fi
-
-if [[ "${STOPPED_FOR_RELOAD}" -eq 1 && -n "${RUNTIME_DIR}" && -d "${RUNTIME_DIR}" && -x "${FRAMELINED_BIN}" ]]; then
-  echo "==> 5. Restarting user framelined..."
-  su -s /bin/sh "${TARGET_USER}" -c "XDG_RUNTIME_DIR='${RUNTIME_DIR}' nohup setsid '${FRAMELINED_BIN}' >'${RUNTIME_DIR}/framelined.log' 2>&1 </dev/null &"
-  sleep 1
-fi
-
-echo "==> Done! Active loopback device(s):"
+echo "==> Active loopback device(s):"
 ls -l /dev/video* 2>/dev/null || true
+exit "$busy"

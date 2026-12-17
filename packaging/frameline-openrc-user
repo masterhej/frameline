@@ -6,7 +6,11 @@ description="GoPro HERO13 virtual camera daemon"
 
 : "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR must be set for the user session}"
 
-command="/usr/bin/framelined"
+if [ -x "${HOME}/.local/bin/framelined" ]; then
+	command="${HOME}/.local/bin/framelined"
+else
+	command="/usr/bin/framelined"
+fi
 command_background="yes"
 pidfile="${XDG_RUNTIME_DIR}/framelined.pid"
 output_log="${XDG_RUNTIME_DIR}/framelined.log"
