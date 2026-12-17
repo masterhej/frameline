@@ -250,7 +250,7 @@ install_system() {
   fi
 }
 
-if [[ -d /sys/module/v4l2loopback && -f /etc/udev/rules.d/99-frameline.rules ]]; then
+if [[ -d /sys/module/v4l2loopback && -f /etc/udev/rules.d/99-frameline.rules && -x /usr/local/libexec/frameline/install-system.sh ]]; then
   SYSTEM_STATUS="Already configured"
 elif (( SKIP_SYSTEM )); then
   SYSTEM_STATUS="Skipped (--no-system)"

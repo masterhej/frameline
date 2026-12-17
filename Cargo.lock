@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "frameline"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "frameline-frame",
  "frameline-media",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "frameline-frame"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "frameline-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "frameline-frame",
  "libc",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "frameline-pipewire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "frameline-frame",
  "libc",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "frameline-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "frameline-frame",
  "libc",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "frameline-ts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "frameline-frame",
  "libc",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "frameline-v4l2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "frameline-frame",
  "libc",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "framelined"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "frameline-frame",
  "frameline-media",
