@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpcast_frame::{ControlRequest, ControlResponse};
 use thiserror::Error;
 
-const IPC_TIMEOUT: Duration = Duration::from_secs(2);
+const IPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 pub enum IpcError {

@@ -84,10 +84,7 @@ struct Camera {
 impl Camera {
     fn new(network: UsbCameraNetwork) -> Self {
         let now = Instant::now();
-        let client = GoProClient::new(network.camera_ipv4, network.host_ipv4)
-            .with_connect_timeout(Duration::from_millis(500))
-            .with_read_timeout(Duration::from_millis(1500))
-            .with_write_timeout(Duration::from_millis(500));
+        let client = GoProClient::new(network.camera_ipv4, network.host_ipv4);
         Self {
             network,
             client,
