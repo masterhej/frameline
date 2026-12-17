@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+obs/*.so
+obs/*.o
+shaders/*.spv
+*.mkv
+*.ts
