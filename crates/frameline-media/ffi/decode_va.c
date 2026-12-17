@@ -57,7 +57,6 @@ static int open_codec(Decoder *d, int fd)
         return -1;
     ctx->thread_count = 1;
     ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    ctx->flags2 |= AV_CODEC_FLAG2_FAST;
     ctx->max_pixels = 4096 * 4096;
     if (fd >= 0) {
         ctx->hw_device_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VAAPI);
@@ -101,11 +100,24 @@ Decoder *gp_decoder_new(int fd)
     return NULL;
 }
 
-static int decode_one(Decoder *d)
+static int decode_one(Decoder *d, const uint8_t *input, int len)
 {
+    av_packet_unref(d->packet);
+    int ret = av_new_packet(d->packet, len);
+    if (ret < 0)
+        return ret;
+    memcpy(d->packet->data, input, len); // av_new_packet provides zero padding.
+
     av_frame_unref(d->frame);
     av_frame_unref(d->download);
-    int ret = avcodec_send_packet(d->codec, d->packet);
+    // Output left over from a previous AU must not inherit this AU's metadata.
+    // Retry the unconsumed packet only while receive makes forward progress.
+    while ((ret = avcodec_send_packet(d->codec, d->packet)) == AVERROR(EAGAIN)) {
+        ret = avcodec_receive_frame(d->codec, d->frame);
+        if (ret < 0)
+            return ret;
+        av_frame_unref(d->frame);
+    }
     if (ret < 0)
         return ret;
     ret = avcodec_receive_frame(d->codec, d->frame);
@@ -154,11 +166,9 @@ static int decode_one(Decoder *d)
 const uint8_t *gp_decode(Decoder *d, const uint8_t *input, int len,
                          int *width, int *height, int *full, int *matrix, int *hardware)
 {
-    av_packet_unref(d->packet);
-    if (!d->codec || av_new_packet(d->packet, len) < 0)
+    if (!d->codec)
         return NULL;
-    memcpy(d->packet->data, input, len); // av_new_packet provides zero padding.
-    int result = decode_one(d);
+    int result = decode_one(d, input, len);
     // A missing PPS before the first IDR or a damaged packet can cause
     // AVERROR_INVALIDDATA on a healthy device. Only retry explicit VA failures.
     if (d->display && d->hw_failed) {
@@ -168,7 +178,7 @@ const uint8_t *gp_decode(Decoder *d, const uint8_t *input, int len,
             close_codec(d);
             return NULL;
         }
-        result = decode_one(d);
+        result = decode_one(d, input, len);
     }
     if (result != 1)
         return NULL;

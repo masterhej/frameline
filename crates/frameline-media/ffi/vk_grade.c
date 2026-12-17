@@ -1,11 +1,13 @@
 #define FRAMELINE_VK_COMPUTE_ONLY
 #include <vulkan/vulkan.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
-enum { SLOTS = 4, PARAM_BYTES = 72 };
+enum { SLOTS = 8, PARAM_BYTES = 72 };
 #define CHECK(expr) do { if ((expr) != VK_SUCCESS) return 0; } while (0)
 
 typedef struct {
@@ -26,7 +28,8 @@ typedef struct {
     VkCommandBuffer cmd;
     VkDescriptorSetLayout bindings;
     VkDescriptorPool descriptors;
-    VkDescriptorSet set;
+    VkDescriptorSet sets[SLOTS];
+    VkFence fence;
     VkPipelineLayout layout;
     VkPipeline pipeline;
     VkShaderModule shader;
@@ -69,6 +72,10 @@ static int supports_export(VkPhysicalDevice gpu)
 // with identical PCI IDs. A negative fd requests host readback for parity tests.
 static int matches(VkPhysicalDevice gpu, int fd)
 {
+    VkPhysicalDeviceProperties basic;
+    vkGetPhysicalDeviceProperties(gpu, &basic);
+    if (basic.apiVersion < VK_API_VERSION_1_2)
+        return 0;
     if (fd >= 0 && !supports_export(gpu))
         return 0;
     VkPhysicalDeviceDrmPropertiesEXT drm = {
@@ -79,8 +86,6 @@ static int matches(VkPhysicalDevice gpu, int fd)
         .pNext = fd < 0 ? NULL : &drm,
     };
     vkGetPhysicalDeviceProperties2(gpu, &props);
-    if (props.properties.apiVersion < VK_API_VERSION_1_4)
-        return 0;
     VkPhysicalDevice8BitStorageFeatures bytes = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES,
     };
@@ -110,7 +115,7 @@ static int create_device(Grade *g, int fd)
 {
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "frameline",
-        .apiVersion = VK_API_VERSION_1_4,
+        .apiVersion = VK_API_VERSION_1_2,
     };
     VkInstanceCreateInfo instance = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
@@ -237,17 +242,20 @@ static int create_pipeline(Grade *g, const uint32_t *code, size_t len)
         .bindingCount = 3, .pBindings = bindings,
     };
     CHECK(vkCreateDescriptorSetLayout(device, &descriptors, NULL, &g->bindings));
-    VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+    VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * SLOTS };
     VkDescriptorPoolCreateInfo pool = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size,
+        .maxSets = SLOTS, .poolSizeCount = 1, .pPoolSizes = &size,
     };
     CHECK(vkCreateDescriptorPool(device, &pool, NULL, &g->descriptors));
     VkDescriptorSetAllocateInfo set = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = g->descriptors, .descriptorSetCount = 1, .pSetLayouts = &g->bindings,
     };
-    CHECK(vkAllocateDescriptorSets(device, &set, &g->set));
+    for (unsigned i = 0; i < SLOTS; ++i)
+        CHECK(vkAllocateDescriptorSets(device, &set, &g->sets[i]));
+    VkFenceCreateInfo fence = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    CHECK(vkCreateFence(device, &fence, NULL, &g->fence));
     VkPushConstantRange params = { VK_SHADER_STAGE_COMPUTE_BIT, 0, PARAM_BYTES };
     VkPipelineLayoutCreateInfo layout = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -294,6 +302,7 @@ void gp_vk_free(Grade *g)
     VkDevice dev = g->device;
     if (dev) {
         vkDeviceWaitIdle(dev);
+        vkDestroyFence(dev, g->fence, NULL);
         vkDestroyCommandPool(dev, g->pool, NULL);
         vkDestroyPipeline(dev, g->pipeline, NULL);
         vkDestroyShaderModule(dev, g->shader, NULL);
@@ -311,6 +320,23 @@ void gp_vk_free(Grade *g)
     free(g);
 }
 
+static void bind_slot(Grade *g, unsigned slot)
+{
+    Buffer *out = &g->bgrx[slot];
+    VkDescriptorBufferInfo buffers[] = {
+        {g->input.handle, 0, g->input.size}, {out->handle, 0, out->size},
+        {g->nv12.handle, 0, g->nv12.size},
+    };
+    VkWriteDescriptorSet writes[3];
+    for (unsigned i = 0; i < 3; ++i)
+        writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = g->sets[slot], .dstBinding = i, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffers[i],
+        };
+    vkUpdateDescriptorSets(g->device, 3, writes, 0, NULL);
+}
+
 Grade *gp_vk_new(int fd, uint32_t w, uint32_t h, const uint32_t *code, size_t len)
 {
     Grade *g = calloc(1, sizeof(*g));
@@ -323,9 +349,11 @@ Grade *gp_vk_new(int fd, uint32_t w, uint32_t h, const uint32_t *code, size_t le
         !create_buffer(g, &g->input, n * 3 / 2, UPLOAD) ||
         !create_buffer(g, &g->nv12, n * 3 / 2, READBACK))
         goto fail;
-    for (unsigned i = 0; i < SLOTS; ++i)
+    for (unsigned i = 0; i < SLOTS; ++i) {
         if (!create_buffer(g, &g->bgrx[i], n * 4, fd >= 0 ? EXPORT_DMABUF : READBACK))
             goto fail;
+        bind_slot(g, i);
+    }
     return g;
 fail:
     gp_vk_free(g);
@@ -341,7 +369,13 @@ int gp_vk_export(Grade *g, unsigned slot)
         .memory = g->bgrx[slot].memory, .handleType = dma_buf,
     };
     int fd;
-    return g->export_fd(g->device, &info, &fd) == VK_SUCCESS ? fd : -1;
+    if (g->export_fd(g->device, &info, &fd) != VK_SUCCESS)
+        return -1;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 int gp_vk_run(Grade *g, unsigned slot, const void *params, const void *input,
@@ -352,18 +386,6 @@ int gp_vk_run(Grade *g, unsigned slot, const void *params, const void *input,
     Buffer *out = &g->bgrx[slot];
     memcpy(g->input.map, input, g->input.size);
     CHECK(vkResetCommandPool(g->device, g->pool, 0));
-    VkDescriptorBufferInfo buffers[] = {
-        {g->input.handle, 0, g->input.size}, {out->handle, 0, out->size},
-        {g->nv12.handle, 0, g->nv12.size},
-    };
-    VkWriteDescriptorSet writes[3];
-    for (unsigned i = 0; i < 3; ++i)
-        writes[i] = (VkWriteDescriptorSet){
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = g->set, .dstBinding = i, .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffers[i],
-        };
-    vkUpdateDescriptorSets(g->device, 3, writes, 0, NULL);
     VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -381,7 +403,7 @@ int gp_vk_run(Grade *g, unsigned slot, const void *params, const void *input,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 1, &acquire, 0, NULL);
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g->layout, 0, 1, &g->set, 0, NULL);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g->layout, 0, 1, &g->sets[slot], 0, NULL);
     vkCmdPushConstants(cmd, g->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PARAM_BYTES, params);
     vkCmdDispatch(cmd, (g->width + 7) / 8, (g->height + 7) / 8, 1);
     VkMemoryBarrier barrier = {
@@ -399,8 +421,9 @@ int gp_vk_run(Grade *g, unsigned slot, const void *params, const void *input,
     VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd,
     };
-    CHECK(vkQueueSubmit(g->queue, 1, &submit, VK_NULL_HANDLE));
-    CHECK(vkQueueWaitIdle(g->queue));
+    CHECK(vkResetFences(g->device, 1, &g->fence));
+    CHECK(vkQueueSubmit(g->queue, 1, &submit, g->fence));
+    CHECK(vkWaitForFences(g->device, 1, &g->fence, VK_TRUE, UINT64_MAX));
     out->released = g->export_fd != NULL;
     memcpy(nv12, g->nv12.map, g->nv12.size);
     if (readback && out->map)

@@ -15,9 +15,15 @@ use decoder::Decoder;
 use frameline_frame::{
     AccessUnit, Colorimetry, FrameMeta, GradeParams, GradedFrame, PixelFormat, monotonic_ns,
 };
-use grade::Params;
 #[cfg(has_vulkan)]
-use {std::os::fd::AsFd, vulkan_grade::VulkanGrader};
+use {
+    grade::Params,
+    std::{
+        os::fd::AsFd,
+        time::{Duration, Instant},
+    },
+    vulkan_grade::VulkanGrader,
+};
 
 pub use dmabuf_ipc::DmaBuf;
 pub use dmabuf_ipc::DmaBufBroadcaster;
@@ -33,10 +39,35 @@ pub enum Bgrx {
 #[derive(Debug)]
 pub struct GradedOutput {
     pub nv12: GradedFrame,
-    /// Full-range BGRx with the same sequence and dimensions as nv12.
+    /// Full-range BGRx DMA-BUF, or an empty CPU vector on software fallback.
+    /// Use CpuGrader::grade for both CPU outputs.
     pub bgrx: Bgrx,
     pub input_color: Colorimetry,
     pub vaapi: bool,
+}
+
+#[cfg(has_vulkan)]
+#[derive(Default)]
+struct VulkanRetry {
+    failures: u8,
+    retry_after: Option<Instant>,
+}
+
+#[cfg(has_vulkan)]
+impl VulkanRetry {
+    fn ready(&self, now: Instant) -> bool {
+        self.retry_after.is_none_or(|when| now >= when)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        let delay = Duration::from_secs(2 << self.failures.min(5));
+        self.retry_after = Some(now + delay);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 pub struct MediaPipeline {
@@ -46,7 +77,7 @@ pub struct MediaPipeline {
     #[cfg(has_vulkan)]
     vulkan: Option<VulkanGrader>,
     #[cfg(has_vulkan)]
-    try_vulkan: bool,
+    retry: VulkanRetry,
     cpu: CpuGrader,
 }
 
@@ -63,8 +94,6 @@ impl MediaPipeline {
             result => result?,
         };
         Ok(Self {
-            #[cfg(has_vulkan)]
-            try_vulkan: node.is_some(),
             node,
             ..Self::cpu()
         })
@@ -78,9 +107,29 @@ impl MediaPipeline {
             #[cfg(has_vulkan)]
             vulkan: None,
             #[cfg(has_vulkan)]
-            try_vulkan: false,
+            retry: VulkanRetry::default(),
             cpu: CpuGrader::default(),
         }
+    }
+
+    /// Retire all exported surfaces on a privacy transition. Outstanding leases
+    /// stay valid, but subsequent dispatches cannot write to those allocations.
+    pub fn reset_gpu_pool(&mut self) {
+        #[cfg(has_vulkan)]
+        {
+            self.vulkan = None;
+            self.retry.reset();
+        }
+    }
+
+    /// Return a consumed frame's owned data for reuse by a later Vulkan dispatch.
+    pub fn recycle_nv12(&mut self, data: Vec<u8>) {
+        #[cfg(has_vulkan)]
+        if let Some(vk) = &mut self.vulkan {
+            vk.recycle_nv12(data);
+        }
+        #[cfg(not(has_vulkan))]
+        drop(data);
     }
 
     /// Returns None for invalid input, decode errors or a decoder waiting for an IDR.
@@ -96,35 +145,38 @@ impl MediaPipeline {
             self.generation = self.decoder.as_ref().map(|_| au.generation);
         }
         let (src, vaapi) = self.decoder.as_mut()?.decode(au)?;
-        let p = Params::new(src, params)?;
-        #[cfg(has_vulkan)]
-        if self.try_vulkan && self.vulkan.as_ref().is_none_or(|vk| !vk.matches(src)) {
-            // Release the old surface pool before allocating at the new size.
-            self.vulkan = None;
-            self.vulkan = self
-                .node
-                .as_ref()
-                .and_then(|node| VulkanGrader::new(node.as_fd(), src));
-            self.try_vulkan = self.vulkan.is_some();
-        }
         #[cfg(not(has_vulkan))]
         let hardware = None;
         #[cfg(has_vulkan)]
-        let hardware = match self.vulkan.as_mut().map(|vk| vk.grade(src, &p)) {
-            Some(Ok(frame)) => frame,
-            Some(Err(())) => {
+        let hardware = if let Some(node) = &self.node
+            && self.retry.ready(Instant::now())
+        {
+            let p = Params::new(src, params)?;
+            if self.vulkan.as_ref().is_none_or(|vk| !vk.matches(src)) {
                 self.vulkan = None;
-                self.try_vulkan = false;
-                None
+                self.vulkan = VulkanGrader::new(node.as_fd(), src);
             }
-            None => None,
+            match self.vulkan.as_mut().map(|vk| vk.grade(src, &p)) {
+                Some(Ok(Some(frame))) => {
+                    self.retry.reset();
+                    Some(frame)
+                }
+                Some(Ok(None)) => None, // All slots are leased.
+                Some(Err(())) | None => {
+                    self.vulkan = None;
+                    self.retry.failed(Instant::now());
+                    None
+                }
+            }
+        } else {
+            None
         };
         let (data, bgrx) = match hardware {
             Some((nv12, lease)) => (nv12, Bgrx::DmaBuf(lease)),
-            None => {
-                let out = self.cpu.run(src, &p);
-                (out.nv12, Bgrx::Cpu(out.bgrx))
-            }
+            None => (
+                self.cpu.grade_nv12_only(src, params)?,
+                Bgrx::Cpu(Vec::new()),
+            ),
         };
         let meta = FrameMeta {
             generation: au.generation,
@@ -153,6 +205,44 @@ impl MediaPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(has_vulkan)]
+    #[test]
+    fn vulkan_retry_doubles_caps_and_resets_after_success() {
+        let mut retry = VulkanRetry::default();
+        let mut now = Instant::now();
+        assert!(retry.ready(now));
+        for seconds in [2, 4, 8, 16, 32, 64, 64, 64] {
+            retry.failed(now);
+            now += Duration::from_secs(seconds);
+            assert!(!retry.ready(now - Duration::from_nanos(1)));
+            assert!(retry.ready(now));
+        }
+        retry.reset();
+        assert_eq!(retry.retry_after, None);
+        retry.failed(now);
+        assert_eq!(retry.retry_after, Some(now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn reset_gpu_pool_preserves_decoder_and_allows_immediate_retry() {
+        let mut pipeline = MediaPipeline::cpu();
+        let params = GradeParams::default();
+        pipeline.decode_and_grade(&black_idr(), &params).unwrap();
+        #[cfg(has_vulkan)]
+        {
+            pipeline.retry.failed(Instant::now());
+            pipeline.retry.failed(Instant::now());
+        }
+        pipeline.reset_gpu_pool();
+        #[cfg(has_vulkan)]
+        {
+            assert!(pipeline.vulkan.is_none());
+            assert_eq!(pipeline.retry.retry_after, None);
+            assert_eq!(pipeline.retry.failures, 0);
+        }
+        pipeline.decode_and_grade(&black_p(), &params).unwrap();
+    }
 
     fn black_idr() -> AccessUnit {
         // Annex-B High Profile SPS + PPS + IDR, limited black. The 64x64
@@ -276,6 +366,6 @@ mod tests {
         assert_eq!(y, &[16; 64 * 64]);
         assert_eq!(uv, &[128; 64 * 32]);
         let Bgrx::Cpu(rgb) = out.bgrx else { panic!() };
-        assert!(rgb.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
+        assert_eq!(rgb.capacity(), 0);
     }
 }
