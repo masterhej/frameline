@@ -4,6 +4,7 @@ members = [
     "crates/gpcast-frame",
     "crates/gpcast-ts",
     "crates/gpcast-proto",
+    "crates/gpcast-pipewire",
 ]
 
 [workspace.package]
