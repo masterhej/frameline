@@ -1,0 +1,10 @@
+[package]
+name = "gpcast-v4l2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpcast-frame.workspace = true
+libc.workspace = true
+thiserror.workspace = true
