@@ -6,6 +6,7 @@ members = [
     "crates/gpcast-proto",
     "crates/gpcast-pipewire",
     "crates/gpcast-media",
+    "crates/gpcast-v4l2",
 ]
 
 [workspace.package]
@@ -19,3 +20,8 @@ serde_json = "1"
 thiserror = "2"
 libc = "0.2"
 gpcast-frame = { path = "crates/gpcast-frame" }
+gpcast-ts = { path = "crates/gpcast-ts" }
+gpcast-proto = { path = "crates/gpcast-proto" }
+gpcast-pipewire = { path = "crates/gpcast-pipewire" }
+gpcast-media = { path = "crates/gpcast-media" }
+gpcast-v4l2 = { path = "crates/gpcast-v4l2" }
