@@ -1,0 +1,27 @@
+[Desktop Entry]
+Type=Application
+Name=Frameline
+GenericName=GoPro Virtual Webcam
+Comment=Control your GoPro HERO13 Black virtual webcam, privacy shutter, and image quality
+Exec=frameline-ui
+Icon=frameline
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=gopro;webcam;camera;obs;pipewire;v4l2;
+Actions=Privacy;EnableV4L2;Restart;Stop;
+
+[Desktop Action Privacy]
+Name=Toggle Privacy Shutter
+Exec=frameline-ui --privacy-toggle
+
+[Desktop Action EnableV4L2]
+Name=Enable V4L2 (Discord) & USB Rule
+Exec=frameline-ui --enable-system
+
+[Desktop Action Restart]
+Name=Restart Camera Daemon
+Exec=frameline-ui --restart
+
+[Desktop Action Stop]
+Name=Stop Camera Daemon
+Exec=frameline-ui --stop

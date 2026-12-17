@@ -3,51 +3,23 @@
 version = 4
 
 [[package]]
-name = "gpcast"
+name = "frameline"
 version = "0.1.0"
 dependencies = [
- "gpcast-frame",
- "gpcast-media",
- "gpcast-proto",
- "gpcast-ts",
- "gpcast-v4l2",
+ "frameline-frame",
+ "frameline-media",
+ "frameline-proto",
+ "frameline-ts",
+ "frameline-v4l2",
  "serde",
  "serde_json",
  "thiserror",
 ]
 
 [[package]]
-name = "gpcast-frame"
+name = "frameline-frame"
 version = "0.1.0"
 dependencies = [
- "libc",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "gpcast-media"
-version = "0.1.0"
-dependencies = [
- "gpcast-frame",
- "libc",
-]
-
-[[package]]
-name = "gpcast-pipewire"
-version = "0.1.0"
-dependencies = [
- "gpcast-frame",
- "libc",
- "thiserror",
-]
-
-[[package]]
-name = "gpcast-proto"
-version = "0.1.0"
-dependencies = [
- "gpcast-frame",
  "libc",
  "serde",
  "serde_json",
@@ -55,33 +27,61 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpcast-ts"
+name = "frameline-media"
 version = "0.1.0"
 dependencies = [
- "gpcast-frame",
+ "frameline-frame",
+ "libc",
+]
+
+[[package]]
+name = "frameline-pipewire"
+version = "0.1.0"
+dependencies = [
+ "frameline-frame",
  "libc",
  "thiserror",
 ]
 
 [[package]]
-name = "gpcast-v4l2"
+name = "frameline-proto"
 version = "0.1.0"
 dependencies = [
- "gpcast-frame",
+ "frameline-frame",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "frameline-ts"
+version = "0.1.0"
+dependencies = [
+ "frameline-frame",
  "libc",
  "thiserror",
 ]
 
 [[package]]
-name = "gpcastd"
+name = "frameline-v4l2"
 version = "0.1.0"
 dependencies = [
- "gpcast-frame",
- "gpcast-media",
- "gpcast-pipewire",
- "gpcast-proto",
- "gpcast-ts",
- "gpcast-v4l2",
+ "frameline-frame",
+ "libc",
+ "thiserror",
+]
+
+[[package]]
+name = "framelined"
+version = "0.1.0"
+dependencies = [
+ "frameline-frame",
+ "frameline-media",
+ "frameline-pipewire",
+ "frameline-proto",
+ "frameline-ts",
+ "frameline-v4l2",
  "libc",
  "serde_json",
 ]

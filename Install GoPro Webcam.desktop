@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Install GoPro Webcam (gpcast)
-GenericName=One-Click GoPro Webcam Installer
-Comment=Install gpcast daemon, OBS zero-copy plugin, PipeWire camera, autostart, and optional V4L2/Discord support
-Exec=sh -c "exec \\"\\$(dirname \\"\\$1\\")/install.sh\\" --gui" _ %k
-Icon=camera-video
-Terminal=false
-Categories=AudioVideo;Video;

@@ -60,7 +60,7 @@ vec3 deband(int i, ivec2 q) {
 }
 
 // FidelityFX CAS, sharpen-only cross kernel, per-channel weights.
-// See crates/gpcast-media/LICENSE-CAS for the MIT notice.
+// See crates/frameline-media/LICENSE-CAS for the MIT notice.
 vec3 grade(int i) {
     vec3 c = filtered[i];
     vec3 a = filtered[i-1], b = filtered[i+1], d = filtered[i-10], e = filtered[i+10];

@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+# OpenRC user service template for framelined.
+
+name="framelined"
+description="GoPro HERO13 virtual camera daemon"
+
+: "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR must be set for the user session}"
+
+command="/usr/bin/framelined"
+command_background="yes"
+pidfile="${XDG_RUNTIME_DIR}/framelined.pid"
+output_log="${XDG_RUNTIME_DIR}/framelined.log"
+error_log="${XDG_RUNTIME_DIR}/framelined.log"
+
+depend() {
+	after pipewire wireplumber
+}

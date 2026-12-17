@@ -1,0 +1,9 @@
+[package]
+name = "frameline-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+frameline-frame.workspace = true
+libc.workspace = true

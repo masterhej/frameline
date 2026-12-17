@@ -1,0 +1,15 @@
+[package]
+name = "framelined"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+frameline-frame.workspace = true
+frameline-media.workspace = true
+frameline-pipewire.workspace = true
+frameline-proto.workspace = true
+frameline-ts.workspace = true
+frameline-v4l2.workspace = true
+libc.workspace = true
+serde_json.workspace = true

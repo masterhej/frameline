@@ -1,9 +1,0 @@
-[package]
-name = "gpcast-media"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-gpcast-frame.workspace = true
-libc.workspace = true

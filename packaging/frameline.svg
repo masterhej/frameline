@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d2430"/>
+      <stop offset="100%" stop-color="#0d1117"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#58657a"/>
+      <stop offset="100%" stop-color="#1c222d"/>
+    </linearGradient>
+    <radialGradient id="glass" cx="38%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#56c8ff"/>
+      <stop offset="45%" stop-color="#17528c"/>
+      <stop offset="85%" stop-color="#0b1f38"/>
+      <stop offset="100%" stop-color="#050a12"/>
+    </radialGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)" stroke="#303949" stroke-width="2.5"/>
+  <!-- Cinema viewfinder frameline corner brackets -->
+  <g fill="none" stroke="#38bdf8" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M22 40 V24 H38"/>
+    <path d="M90 24 H106 V40"/>
+    <path d="M22 88 V104 H38"/>
+    <path d="M90 104 H106 V88"/>
+  </g>
+  <!-- Center optical lens -->
+  <circle cx="64" cy="64" r="30" fill="url(#ring)" stroke="#64748b" stroke-width="2"/>
+  <circle cx="64" cy="64" r="23" fill="#090d14" stroke="#283241" stroke-width="2"/>
+  <circle cx="64" cy="64" r="18" fill="url(#glass)"/>
+  <circle cx="57" cy="57" r="5" fill="#ffffff" opacity="0.45"/>
+  <circle cx="71" cy="71" r="2.2" fill="#7dd3fc" opacity="0.7"/>
+  <!-- Live tally indicator -->
+  <circle cx="94" cy="34" r="4.5" fill="#22d3ee"/>
+  <circle cx="94" cy="34" r="2" fill="#ecfeff"/>
+</svg>

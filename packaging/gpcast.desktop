@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=GoPro Virtual Camera Daemon
-Comment=Automatically expose a USB-connected GoPro HERO13 Black as a Linux webcam
-Exec=gpcastd
-Icon=gpcast
-Terminal=false
-X-KDE-autostart-phase=2
-X-GNOME-Autostart-enabled=true
