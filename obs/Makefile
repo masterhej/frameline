@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2
 WARNFLAGS := -Wall -Wextra -Werror
-CPPFLAGS += -I/usr/include -idirafter include
+CPPFLAGS += $(shell pkg-config --cflags libobs 2>/dev/null) -idirafter include
 OBS_LIBS := $(shell pkg-config --libs libobs 2>/dev/null)
 
 TARGET := obs-frameline.so
@@ -11,7 +11,7 @@ SOURCES := obs-frameline.c
 
 all: $(TARGET)
 
-$(TARGET): $(SOURCES)
+$(TARGET): $(SOURCES) Makefile
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -std=c11 -fPIC -pthread -shared -o $@ $(SOURCES) $(OBS_LIBS)
 
 install-user: $(TARGET)

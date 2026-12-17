@@ -8,11 +8,15 @@ Icon=frameline
 Terminal=false
 Categories=AudioVideo;Video;Recorder;
 Keywords=gopro;webcam;camera;obs;pipewire;v4l2;
-Actions=Privacy;EnableV4L2;Restart;Stop;
+Actions=PrivacyOn;PrivacyOff;EnableV4L2;Restart;Stop;
 
-[Desktop Action Privacy]
-Name=Toggle Privacy Shutter
-Exec=frameline-ui --privacy-toggle
+[Desktop Action PrivacyOn]
+Name=Close Privacy Shutter
+Exec=frameline-ui --privacy-on
+
+[Desktop Action PrivacyOff]
+Name=Open Privacy Shutter
+Exec=frameline-ui --privacy-off
 
 [Desktop Action EnableV4L2]
 Name=Enable V4L2 (Discord) & USB Rule
