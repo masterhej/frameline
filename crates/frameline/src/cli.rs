@@ -20,6 +20,8 @@ PROBE OPTIONS:
     --duration SECS           Capture measurement duration (default: 5)
     --save-h264 PATH          Save Annex-B H.264 elementary stream
     --probe-preview           Also check the webcam preview endpoint
+    --socket PATH             Check this daemon socket before capture
+    --force                   Override daemon and overheating safeguards
     --json                    Print the complete probe report as JSON
 
 SET GRADE OPTIONS:
@@ -42,8 +44,8 @@ SET CAMERA OPTIONS:
     --antiflicker 50|60
     --always-on [BOOL]        Keep the camera streaming without consumers
 
-The daemon IPC socket defaults to $XDG_RUNTIME_DIR/frameline.sock, or
-/tmp/frameline.sock when XDG_RUNTIME_DIR is unset.
+The daemon IPC socket defaults to $XDG_RUNTIME_DIR/frameline.sock.
+Specify --socket PATH when XDG_RUNTIME_DIR is unset.
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +71,8 @@ pub struct ProbeArgs {
     pub duration_secs: f64,
     pub save_h264: Option<PathBuf>,
     pub probe_preview: bool,
+    pub force: bool,
+    pub socket: Option<PathBuf>,
     pub json: bool,
 }
 
@@ -79,6 +83,8 @@ impl Default for ProbeArgs {
             duration_secs: 5.0,
             save_h264: None,
             probe_preview: false,
+            force: false,
+            socket: None,
             json: false,
         }
     }
@@ -191,7 +197,7 @@ pub enum CliCommand {
     Set(SetArgs),
     Privacy(PrivacyArgs),
     Stop(SocketArgs),
-    Doctor(SocketArgs),
+    Doctor(Option<PathBuf>),
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<CliCommand, String>
@@ -211,13 +217,14 @@ where
         "watch" => parse_watch(rest).map(CliCommand::Watch),
         "set" => parse_set(rest).map(CliCommand::Set),
         "privacy" => parse_privacy(rest).map(CliCommand::Privacy),
-        "stop" => {
-            parse_socket_only(rest, "stop").map(|socket| CliCommand::Stop(SocketArgs { socket }))
-        }
-        "doctor" => parse_socket_only(rest, "doctor")
-            .map(|socket| CliCommand::Doctor(SocketArgs { socket })),
+        "stop" => Ok(CliCommand::Stop(SocketArgs {
+            socket: resolve_socket(parse_socket_only(rest, "stop")?)?,
+        })),
+        "doctor" => parse_socket_only(rest, "doctor").map(CliCommand::Doctor),
         "-V" | "--version" => Ok(CliCommand::Help),
-        other => Err(format!("unknown subcommand {other:?}; run frameline --help")),
+        other => Err(format!(
+            "unknown subcommand {other:?}; run frameline --help"
+        )),
     }
 }
 
@@ -237,6 +244,10 @@ fn parse_probe(args: &[String]) -> Result<ProbeArgs, String> {
         } else if let Some(inline) = long_value(arg, "--save-h264") {
             let value = take_value(args, &mut i, inline, "--save-h264")?;
             out.save_h264 = Some(PathBuf::from(value));
+        } else if arg == "--force" {
+            out.force = true;
+        } else if let Some(inline) = long_value(arg, "--socket") {
+            out.socket = Some(take_value(args, &mut i, inline, "--socket")?.into());
         } else if arg == "--probe-preview" {
             out.probe_preview = true;
         } else if arg == "--json" {
@@ -249,8 +260,18 @@ fn parse_probe(args: &[String]) -> Result<ProbeArgs, String> {
     Ok(out)
 }
 
+pub fn resolve_socket(socket: Option<PathBuf>) -> Result<PathBuf, String> {
+    match socket {
+        Some(path) if path.as_os_str().is_empty() => {
+            Err("--socket requires a non-empty path".into())
+        }
+        Some(path) => Ok(path),
+        None => default_socket_path(),
+    }
+}
+
 fn parse_status(args: &[String]) -> Result<StatusArgs, String> {
-    let mut socket = default_socket_path();
+    let mut socket = None;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -258,7 +279,7 @@ fn parse_status(args: &[String]) -> Result<StatusArgs, String> {
         if is_help(arg) {
             return Err(help_requested());
         } else if let Some(inline) = long_value(arg, "--socket") {
-            socket = PathBuf::from(take_value(args, &mut i, inline, "--socket")?);
+            socket = Some(take_value(args, &mut i, inline, "--socket")?.into());
         } else if arg == "--json" {
             json = true;
         } else {
@@ -266,11 +287,14 @@ fn parse_status(args: &[String]) -> Result<StatusArgs, String> {
         }
         i += 1;
     }
-    Ok(StatusArgs { json, socket })
+    Ok(StatusArgs {
+        json,
+        socket: resolve_socket(socket)?,
+    })
 }
 
 fn parse_watch(args: &[String]) -> Result<WatchArgs, String> {
-    let mut socket = default_socket_path();
+    let mut socket = None;
     let mut interval_secs = 1.0;
     let mut i = 0;
     while i < args.len() {
@@ -281,7 +305,7 @@ fn parse_watch(args: &[String]) -> Result<WatchArgs, String> {
             let value = take_value(args, &mut i, inline, "--interval")?;
             interval_secs = parse_positive_secs(&value, "--interval")?;
         } else if let Some(inline) = long_value(arg, "--socket") {
-            socket = PathBuf::from(take_value(args, &mut i, inline, "--socket")?);
+            socket = Some(take_value(args, &mut i, inline, "--socket")?.into());
         } else {
             return Err(format!("unknown watch option {arg:?}"));
         }
@@ -289,21 +313,21 @@ fn parse_watch(args: &[String]) -> Result<WatchArgs, String> {
     }
     Ok(WatchArgs {
         interval_secs,
-        socket,
+        socket: resolve_socket(socket)?,
     })
 }
 
 fn parse_privacy(args: &[String]) -> Result<PrivacyArgs, String> {
     let mut action = PrivacyAction::Toggle;
     let mut action_seen = false;
-    let mut socket = default_socket_path();
+    let mut socket = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if is_help(arg) {
             return Err(help_requested());
         } else if let Some(inline) = long_value(arg, "--socket") {
-            socket = PathBuf::from(take_value(args, &mut i, inline, "--socket")?);
+            socket = Some(take_value(args, &mut i, inline, "--socket")?.into());
         } else if !arg.starts_with('-') && !action_seen {
             action = match arg.as_str() {
                 "on" => PrivacyAction::On,
@@ -321,18 +345,21 @@ fn parse_privacy(args: &[String]) -> Result<PrivacyArgs, String> {
         }
         i += 1;
     }
-    Ok(PrivacyArgs { action, socket })
+    Ok(PrivacyArgs {
+        action,
+        socket: resolve_socket(socket)?,
+    })
 }
 
-fn parse_socket_only(args: &[String], command: &str) -> Result<PathBuf, String> {
-    let mut socket = default_socket_path();
+fn parse_socket_only(args: &[String], command: &str) -> Result<Option<PathBuf>, String> {
+    let mut socket = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if is_help(arg) {
             return Err(help_requested());
         } else if let Some(inline) = long_value(arg, "--socket") {
-            socket = PathBuf::from(take_value(args, &mut i, inline, "--socket")?);
+            socket = Some(take_value(args, &mut i, inline, "--socket")?.into());
         } else {
             return Err(format!("unknown {command} option {arg:?}"));
         }
@@ -342,11 +369,12 @@ fn parse_socket_only(args: &[String], command: &str) -> Result<PathBuf, String> 
 }
 
 fn parse_set(args: &[String]) -> Result<SetArgs, String> {
+    let mut socket = None;
     let mut out = SetArgs {
         grade: GradeOverrides::default(),
         camera: CameraOverrides::default(),
         always_on: None,
-        socket: default_socket_path(),
+        socket: PathBuf::new(),
     };
     let mut i = 0;
     while i < args.len() {
@@ -354,7 +382,7 @@ fn parse_set(args: &[String]) -> Result<SetArgs, String> {
         if is_help(arg) {
             return Err(help_requested());
         } else if let Some(inline) = long_value(arg, "--socket") {
-            out.socket = PathBuf::from(take_value(args, &mut i, inline, "--socket")?);
+            socket = Some(take_value(args, &mut i, inline, "--socket")?.into());
         } else if let Some(inline) = long_value(arg, "--zoom") {
             out.grade.zoom = Some(parse_f32(
                 &take_value(args, &mut i, inline, "--zoom")?,
@@ -437,6 +465,7 @@ fn parse_set(args: &[String]) -> Result<SetArgs, String> {
     if out.is_empty() {
         return Err("set requires at least one grade, camera, or always-on option".to_string());
     }
+    out.socket = resolve_socket(socket)?;
     Ok(out)
 }
 
@@ -484,11 +513,11 @@ fn parse_optional_bool(
     if let Some(value) = inline {
         return parse_bool(&value, name);
     }
-    if let Some(next) = args.get(*index + 1) {
-        if is_bool_literal(next) {
-            *index += 1;
-            return parse_bool(next, name);
-        }
+    if let Some(next) = args.get(*index + 1)
+        && is_bool_literal(next)
+    {
+        *index += 1;
+        return parse_bool(next, name);
     }
     Ok(true)
 }
@@ -591,6 +620,8 @@ mod tests {
             "--save-h264",
             "capture.h264",
             "--probe-preview",
+            "--force",
+            "--socket=custom.sock",
             "--json",
         ])
         .unwrap();
@@ -601,12 +632,22 @@ mod tests {
         assert_eq!(args.duration_secs, 2.5);
         assert_eq!(args.save_h264, Some(PathBuf::from("capture.h264")));
         assert!(args.probe_preview);
+        assert!(args.force);
+        assert!(!ProbeArgs::default().force);
+        assert_eq!(args.socket, Some("custom.sock".into()));
         assert!(args.json);
     }
 
     #[test]
     fn parses_negative_pan_values() {
-        let cmd = parse(&["set", "--pan-x", "-0.25", "--pan-y=-0.5"]).unwrap();
+        let cmd = parse(&[
+            "set",
+            "--pan-x",
+            "-0.25",
+            "--pan-y=-0.5",
+            "--socket=ctl.sock",
+        ])
+        .unwrap();
         let CliCommand::Set(args) = cmd else {
             panic!("expected set");
         };
@@ -677,6 +718,14 @@ mod tests {
 
     #[test]
     fn parses_privacy_and_socket_commands() {
+        assert_eq!(parse(&["doctor"]).unwrap(), CliCommand::Doctor(None));
+        assert_eq!(
+            parse(&["doctor", "--socket=ctl"]).unwrap(),
+            CliCommand::Doctor(Some("ctl".into()))
+        );
+        for cmd in ["watch", "status", "stop", "privacy"] {
+            assert!(parse(&[cmd, "--socket=ctl"]).is_ok());
+        }
         let CliCommand::Privacy(args) = parse(&["privacy", "off", "--socket", "ctl.sock"]).unwrap()
         else {
             panic!("expected privacy");

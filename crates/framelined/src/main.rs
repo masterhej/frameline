@@ -7,9 +7,9 @@ mod media;
 mod output;
 
 use config::{Config, Settings};
-use fsm::Fsm;
 use frameline_frame::{CameraTelemetry, GradeParams, StreamStats};
 use frameline_media::DmaBufBroadcaster;
+use fsm::Fsm;
 use std::{
     env, io,
     sync::{
@@ -21,20 +21,18 @@ use std::{
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn signal(sig: libc::c_int) {
-    if sig != libc::SIGUSR1 {
-        INTERRUPTED.store(true, Ordering::Relaxed);
-    }
+extern "C" fn signal(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
 fn install_signals() -> io::Result<()> {
     // SAFETY: initialized signal mask, static handler performs only an atomic
-    // store. Omit SA_RESTART so T0 can interrupt T1's blocking connect.
+    // store.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         libc::sigemptyset(&mut action.sa_mask);
         action.sa_sigaction = signal as *const () as libc::sighandler_t;
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGUSR1] {
+        for sig in [libc::SIGINT, libc::SIGTERM] {
             if libc::sigaction(sig, &action, std::ptr::null_mut()) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -51,6 +49,7 @@ struct State {
     stats: StreamStats,
     // Captured with the mailbox frame so T3 only counts its first delivery.
     published_to_obs: bool,
+    recycled_nv12: Option<Vec<u8>>,
     gpu: Option<String>,
     backend: &'static str,
     pipewire: u32,
@@ -68,6 +67,7 @@ impl State {
             telemetry: CameraTelemetry::default(),
             stats: StreamStats::default(),
             published_to_obs: false,
+            recycled_nv12: None,
             gpu: None,
             backend: "idle",
             pipewire: 0,
@@ -88,7 +88,8 @@ struct Shared {
     state: Mutex<State>,
     queue: ingest::Queue,
     sessions: ingest::SessionSlot,
-    connecting: Mutex<Option<(libc::pthread_t, u64)>>,
+    // Acquire before state for generation changes and final sink submissions.
+    publish_gate: Mutex<()>,
     quit: AtomicBool,
 }
 
@@ -98,13 +99,27 @@ impl Shared {
             state: Mutex::new(State::new(config)),
             queue: ingest::Queue::default(),
             sessions: ingest::SessionSlot::default(),
-            connecting: Mutex::new(None),
+            publish_gate: Mutex::new(()),
             quit: AtomicBool::new(false),
         }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn transition<R>(&self, change: impl FnOnce(&mut State) -> R) -> R {
+        let _gate = self.publish_gate.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut self.state())
+    }
+
+    fn publish_live<R>(&self, generation: u64, submit: impl FnOnce() -> R) -> Option<R> {
+        let _gate = self.publish_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopping() || !self.state().fsm.live(generation) {
+            return None;
+        }
+        // Only the gate spans the nonblocking submission. Status can still run.
+        Some(submit())
     }
 
     fn stopping(&self) -> bool {
@@ -114,7 +129,6 @@ impl Shared {
     fn stop(&self) {
         self.quit.store(true, Ordering::Release);
         self.sessions.close();
-        ingest::interrupt_connect(self);
     }
 }
 
@@ -146,14 +160,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .name("T3 Output".into())
             .spawn_scoped(scope, || output::run(&shared, &config))
             .inspect_err(|_| shared.stop())?;
+        let ipc = thread::Builder::new()
+            .name("T4 IPC".into())
+            .spawn_scoped(scope, || server.run(&shared))
+            .inspect_err(|_| shared.stop())?;
         // The main thread is T0 and owns the only HTTP client.
-        control::run(&shared, &config, server, || {
-            ingest.is_finished() || media.is_finished() || output.is_finished()
+        control::run(&shared, &config, || {
+            ingest.is_finished() || media.is_finished() || output.is_finished() || ipc.is_finished()
         });
-        while !ingest.is_finished() {
-            ingest::interrupt_connect(&shared);
-            thread::sleep(std::time::Duration::from_millis(10));
-        }
         Ok(())
     })?;
     Ok(())

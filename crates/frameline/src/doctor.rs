@@ -9,11 +9,14 @@ use frameline_proto::{GoProClient, camera_ip_from_host_ip, discover_devices, int
 
 use crate::ipc;
 
-pub fn run(socket: &Path) -> Result<(), String> {
+pub fn run(socket: Option<PathBuf>) -> Result<(), String> {
     println!("frameline doctor");
     check_gpus();
     check_pipewire_socket();
-    check_ipc_socket(socket);
+    match crate::cli::resolve_socket(socket) {
+        Ok(socket) => check_ipc_socket(&socket),
+        Err(err) => println!("\nframelined IPC skipped because {err}"),
+    }
     check_obs_plugin();
     check_v4l2loopback();
     check_gopro_usb();
@@ -224,13 +227,13 @@ fn collect_net_candidates(dir: &Path, depth: usize, out: &mut Vec<(String, Optio
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == "net" {
-            if let Ok(net_entries) = fs::read_dir(&path) {
-                if let Some(interface) = net_entries.flatten().next() {
-                    out.push((
-                        interface.file_name().to_string_lossy().into_owned(),
-                        driver_name(dir),
-                    ));
-                }
+            if let Ok(net_entries) = fs::read_dir(&path)
+                && let Some(interface) = net_entries.flatten().next()
+            {
+                out.push((
+                    interface.file_name().to_string_lossy().into_owned(),
+                    driver_name(dir),
+                ));
             }
             continue;
         }

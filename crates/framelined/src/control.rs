@@ -2,8 +2,7 @@ use crate::{
     Shared, State,
     config::{Config, Settings},
     fsm::Action,
-    ingest::{self, Session},
-    ipc::Server,
+    ingest::Session,
 };
 use frameline_frame::{CameraTelemetry, StreamProtocol};
 use frameline_proto::{GoProClient, UsbCameraNetwork, discover_devices, ensure_nmcli_auto_connect};
@@ -24,6 +23,20 @@ const KEEP_ALIVE: Duration = Duration::from_millis(2500);
 struct TsSocket(Option<UdpSocket>);
 
 impl TsSocket {
+    fn for_protocol(
+        &mut self,
+        protocol: StreamProtocol,
+        host: Ipv4Addr,
+    ) -> io::Result<Option<UdpSocket>> {
+        match protocol {
+            StreamProtocol::Rtsp => {
+                self.0 = None;
+                Ok(None)
+            }
+            StreamProtocol::Ts => self.prebind(host, 8554).map(Some),
+        }
+    }
+
     fn prebind(&mut self, host: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
         if let Some(socket) = &self.0
             && socket.local_addr()? == (host, port).into()
@@ -79,6 +92,7 @@ struct Camera {
     next_poll: Instant,
     next_keep_alive: Instant,
     wired: bool,
+    last_was_keep_alive: bool,
 }
 
 impl Camera {
@@ -91,25 +105,27 @@ impl Camera {
             next_poll: now,
             next_keep_alive: now,
             wired: false,
+            last_was_keep_alive: false,
         }
     }
 
     fn poll(&mut self, shared: &Shared) -> frameline_proto::Result<()> {
-        self.next_poll = Instant::now() + POLL;
         let status = self.client.camera_state()?;
-        let mut state = shared.state();
-        state.telemetry.battery_percent = status.battery_percent();
-        state.telemetry.usb_power_connected = status.usb_power_connected();
-        state.telemetry.system_busy = status.system_busy();
-        // A partial response must not release a thermal lockout.
-        if status
-            .status_value(frameline_proto::state::STATUS_OVERHEAT)
-            .is_some()
-        {
-            state.telemetry.overheating = status.overheating();
-        }
-        let hot = state.telemetry.overheating;
-        state.fsm.temperature(hot);
+        self.next_poll = Instant::now() + POLL;
+        shared.transition(|state| {
+            state.telemetry.battery_percent = status.battery_percent();
+            state.telemetry.usb_power_connected = status.usb_power_connected();
+            state.telemetry.system_busy = status.system_busy();
+            // A partial response must not release a thermal lockout.
+            if status
+                .status_value(frameline_proto::state::STATUS_OVERHEAT)
+                .is_some()
+            {
+                state.telemetry.overheating = status.overheating();
+            }
+            let hot = state.telemetry.overheating;
+            state.fsm.temperature(hot);
+        });
         Ok(())
     }
 
@@ -117,44 +133,70 @@ impl Camera {
         self.client.disable_wired_usb()?;
         self.wired = true;
         self.next_keep_alive = Instant::now() + KEEP_ALIVE;
-        let info = self.client.camera_info().ok();
         let webcam_status = self.client.webcam_status().ok();
-        {
+        let retry_stop = {
             let mut state = shared.state();
             state.telemetry.webcam_status = webcam_status;
-            if let Some(info) = info {
-                state.telemetry.model_name = info.model_name;
-                state.telemetry.firmware_version = info.firmware_version;
-                state.telemetry.serial_number = info.serial_number;
+            if webcam_status.is_some_and(|status| status <= 1) {
+                state.fsm.stopped();
             }
+            state.fsm.camera_streaming
+        };
+        if retry_stop {
+            self.stop(shared)?;
+        }
+        if let Ok(info) = self.client.camera_info() {
+            let mut state = shared.state();
+            state.telemetry.model_name = info.model_name;
+            state.telemetry.firmware_version = info.firmware_version;
+            state.telemetry.serial_number = info.serial_number;
         }
         self.poll(shared)
+    }
+
+    fn stop(&self, shared: &Shared) -> frameline_proto::Result<()> {
+        self.client.stop_webcam()?;
+        let mut state = shared.state();
+        state.fsm.stopped();
+        state.telemetry.webcam_status = None;
+        Ok(())
     }
 
     fn start(
         &mut self,
         shared: &Shared,
         settings: Settings,
+        generation: u64,
         ts: &mut TsSocket,
     ) -> frameline_proto::Result<()> {
         let host = self.network.host_ipv4;
-        let udp = match settings.protocol {
-            StreamProtocol::Rtsp => None,
-            StreamProtocol::Ts => Some(ts.prebind(host, 8554)?),
-        };
+        let udp = ts.for_protocol(settings.protocol, host)?;
         if let Err(err) = self.client.set_anti_flicker(settings.anti_flicker) {
             eprintln!("could not apply anti-flicker: {err}");
         }
-        if shared.stopping() {
+        if shared.stopping() || shared.state().fsm.generation() != generation {
             return Ok(());
         }
-        self.client
-            .start_webcam(settings.res, settings.fov, settings.protocol)?;
+        let result = self
+            .client
+            .start_webcam(settings.res, settings.fov, settings.protocol);
         let mut state = shared.state();
-        state.fsm.started(Instant::now());
+        if shared.stopping() {
+            // The control loop will perform the bounded shutdown immediately.
+            return Ok(());
+        }
+        if state.fsm.generation() != generation {
+            drop(state);
+            return self.stop(shared);
+        }
+        result?;
+        if !state.fsm.started(generation, Instant::now()) {
+            drop(state);
+            return self.stop(shared);
+        }
         state.telemetry.webcam_status = None;
         shared.sessions.replace(Session {
-            generation: state.fsm.generation(),
+            generation,
             host,
             camera: self.network.camera_ipv4,
             udp,
@@ -162,16 +204,19 @@ impl Camera {
         Ok(())
     }
 
-    fn next_action(&self, state: &mut State, now: Instant) -> Option<Action> {
+    fn next_action(&mut self, state: &mut State, now: Instant) -> Option<Action> {
         let action = state.fsm.tick(state.consumers(), now);
         // Cooling retains the thermal lockout during recovery. A failed
         // periodic request would reset its retry deadline before Prepare.
         if action.is_some() || state.fsm.backing_off(now) {
             return action;
         }
-        if now >= self.next_keep_alive {
+        let poll_due = now >= self.next_poll;
+        if now >= self.next_keep_alive && !(poll_due && self.last_was_keep_alive) {
+            self.last_was_keep_alive = true;
             Some(Action::KeepAlive)
-        } else if now >= self.next_poll {
+        } else if poll_due {
+            self.last_was_keep_alive = false;
             Some(Action::Poll)
         } else {
             None
@@ -180,30 +225,23 @@ impl Camera {
 
     fn step(&mut self, shared: &Shared, ts: &mut TsSocket) -> frameline_proto::Result<()> {
         let now = Instant::now();
-        let (action, settings) = {
-            let mut s = shared.state();
-            (self.next_action(&mut s, now), s.camera)
-        };
+        let (action, settings, generation) =
+            shared.transition(|s| (self.next_action(s, now), s.camera, s.fsm.generation()));
         match action {
-            Some(Action::Stop) => {
-                self.client.stop_webcam()?;
-                let mut state = shared.state();
-                state.fsm.stopped();
-                state.telemetry.webcam_status = None;
-            }
+            Some(Action::Stop) => self.stop(shared)?,
             Some(Action::Prepare) => {
                 self.prepare(shared)?;
                 shared.state().fsm.prepared();
             }
-            Some(Action::Start) => self.start(shared, settings, ts)?,
+            Some(Action::Start) => self.start(shared, settings, generation, ts)?,
             Some(Action::Exit) => {
                 self.client.exit_webcam()?;
                 shared.state().fsm.exited();
             }
             Some(Action::Poll) => self.poll(shared)?,
             Some(Action::KeepAlive) => {
-                self.next_keep_alive = now + KEEP_ALIVE;
                 self.client.keep_alive()?;
+                self.next_keep_alive = Instant::now() + KEEP_ALIVE;
             }
             None => {}
         }
@@ -212,10 +250,15 @@ impl Camera {
 
     fn shutdown(&self) {
         if self.wired {
-            if let Err(err) = self.client.stop_webcam() {
+            let client = self
+                .client
+                .clone()
+                .with_connect_timeout(Duration::from_secs(1))
+                .with_read_timeout(Duration::from_secs(2));
+            if let Err(err) = client.stop_webcam() {
                 eprintln!("camera stop failed: {err}");
             }
-            if let Err(err) = self.client.exit_webcam() {
+            if let Err(err) = client.exit_webcam() {
                 eprintln!("camera exit failed: {err}");
             }
         }
@@ -245,25 +288,24 @@ fn discover(
     Ok(None)
 }
 
-pub fn run(
-    shared: &Shared,
-    config: &Config,
-    mut server: Server,
-    worker_finished: impl Fn() -> bool,
-) {
+fn disconnect(shared: &Shared, camera: &mut Option<Camera>, ts: &mut TsSocket) {
+    ts.0 = None;
+    if let Some(old_camera) = camera.take() {
+        shared.transition(|state| {
+            state.fsm.disconnected();
+            state.telemetry = CameraTelemetry::default();
+        });
+        shared.sessions.close();
+        old_camera.shutdown();
+    }
+}
+
+pub fn run(shared: &Shared, config: &Config, worker_finished: impl Fn() -> bool) {
     let mut camera: Option<Camera> = None;
     let mut ts = TsSocket::default();
     let mut next_scan = Instant::now();
     let mut next_nmcli = next_scan;
     while !shared.stopping() && !worker_finished() {
-        ingest::interrupt_connect(shared);
-        {
-            let mut state = shared.state();
-            server.poll(&mut state);
-            if state.shutdown {
-                break;
-            }
-        }
         if Instant::now() >= next_scan {
             next_scan = Instant::now() + Duration::from_secs(1);
             match discover(config.nmcli && camera.is_none(), &mut next_nmcli) {
@@ -274,12 +316,9 @@ pub fn run(
                         _ => true,
                     };
                     if changed {
-                        let mut state = shared.state();
-                        if camera.is_some() {
-                            state.fsm.disconnected();
-                            state.telemetry = CameraTelemetry::default();
-                        }
+                        disconnect(shared, &mut camera, &mut ts);
                         camera = network.map(|net| {
+                            let mut state = shared.state();
                             state.fsm.connected();
                             state.telemetry.iface = Some(net.interface.clone());
                             state.telemetry.host_ip = Some(net.host_ipv4.to_string());
@@ -291,19 +330,17 @@ pub fn run(
                 Err(err) => eprintln!("USB discovery failed: {err}"),
             }
         }
-        if let Some(camera) = &mut camera
+        if !shared.stopping()
+            && let Some(camera) = &mut camera
             && let Err(err) = camera.step(shared, &mut ts)
         {
             eprintln!("camera control failed: {err}");
-            shared.state().fsm.failed(Instant::now());
+            shared.transition(|state| state.fsm.failed(Instant::now()));
         }
         thread::sleep(Duration::from_millis(10));
     }
     shared.stop();
-    shared.state().fsm.disconnected();
-    if let Some(camera) = camera {
-        camera.shutdown();
-    }
+    disconnect(shared, &mut camera, &mut ts);
 }
 
 #[cfg(test)]
@@ -313,7 +350,8 @@ mod tests {
     use frameline_proto::UsbCameraDevice;
     use std::{
         fs::File,
-        io::{Read, Write},
+        io::{BufRead, BufReader, Read, Write},
+        net::{SocketAddr, TcpListener},
         os::{
             fd::OwnedFd,
             unix::{fs::MetadataExt, net::UnixDatagram},
@@ -381,6 +419,205 @@ mod tests {
         }
     }
 
+    // Answer real GoProClient requests, including a hook while /start is in flight.
+    fn mock_camera(
+        shared: &Shared,
+        requests: &[(&str, &str)],
+        mut on_request: impl FnMut(&str) + Send,
+        exercise: impl FnOnce(Camera),
+    ) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut camera = Camera::new(network());
+        camera.client = GoProClient::with_camera_addr(addr, Ipv4Addr::LOCALHOST)
+            .with_read_timeout(Duration::from_secs(1));
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for &(expected, body) in requests {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e)
+                                if e.kind() == io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                thread::sleep(Duration::from_millis(1))
+                            }
+                            Err(e) => panic!("expected {expected}: {e}"),
+                        }
+                    };
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert!(
+                        line.starts_with(&format!("GET /gopro/{expected}")),
+                        "{line}"
+                    );
+                    for header in reader.lines() {
+                        if header.unwrap().is_empty() {
+                            break;
+                        }
+                    }
+                    assert!(shared.state.try_lock().is_ok());
+                    assert!(shared.publish_gate.try_lock().is_ok());
+                    on_request(expected);
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            });
+            exercise(camera);
+        });
+    }
+
+    fn starting(shared: &Shared) -> u64 {
+        let mut state = shared.state();
+        state.fsm.connected();
+        state.fsm.temperature(false);
+        state.fsm.always_on = true;
+        assert_eq!(state.fsm.tick(0, Instant::now()), Some(Action::Start));
+        state.fsm.generation()
+    }
+
+    #[test]
+    fn privacy_during_http_start_stops_immediately_without_waiting_for_idr() {
+        let shared = Shared::new(&Config::default());
+        let generation = starting(&shared);
+        mock_camera(
+            &shared,
+            &[
+                ("camera/setting?", "{}"),
+                ("webcam/status", r#"{"status":0}"#),
+                ("webcam/start?", "{}"),
+                ("webcam/stop", "{}"),
+            ],
+            |path| {
+                if path == "webcam/start?" {
+                    shared.transition(|state| state.fsm.privacy(true));
+                }
+            },
+            |mut camera| {
+                camera
+                    .start(
+                        &shared,
+                        Settings::default(),
+                        generation,
+                        &mut TsSocket::default(),
+                    )
+                    .unwrap();
+                let mut state = shared.state();
+                assert!(state.fsm.privacy);
+                assert!(!state.fsm.camera_streaming);
+                assert_eq!(state.fsm.camera, CameraState::Ready);
+                assert_eq!(state.fsm.tick(1, Instant::now()), None);
+            },
+        );
+    }
+
+    #[test]
+    fn recovery_stops_uncertain_stream_unless_status_confirms_idle() {
+        for (hot, status, retry) in [
+            (false, r#"{"status":2}"#, true),
+            (true, "{}", true),
+            (false, r#"{"status":1}"#, false),
+        ] {
+            let shared = Shared::new(&Config::default());
+            starting(&shared);
+            let now = Instant::now();
+            {
+                let mut state = shared.state();
+                if hot {
+                    state.fsm.temperature(true);
+                } else {
+                    state.fsm.privacy(true);
+                }
+                assert_eq!(state.fsm.tick(1, now), Some(Action::Stop));
+                state.fsm.failed(now);
+                assert_eq!(
+                    state.fsm.tick(1, now + Duration::from_secs(1)),
+                    Some(Action::Prepare)
+                );
+                assert!(state.fsm.camera_streaming);
+            }
+            let mut requests = vec![
+                ("camera/control/wired_usb", "{}"),
+                ("webcam/status", status),
+            ];
+            if retry {
+                requests.push(("webcam/stop", "{}"));
+            }
+            requests.push(("camera/info", "{}"));
+            requests.push((
+                "camera/state",
+                if hot {
+                    r#"{"status":{"6":1},"settings":{}}"#
+                } else {
+                    r#"{"status":{},"settings":{}}"#
+                },
+            ));
+            mock_camera(
+                &shared,
+                &requests,
+                |_| {},
+                |mut camera| {
+                    camera.prepare(&shared).unwrap();
+                    let state = shared.state();
+                    assert!(!state.fsm.camera_streaming);
+                    assert_eq!(state.fsm.camera == CameraState::Cooling, hot);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn rtsp_and_disconnect_release_ts_and_shutdown_old_camera_outside_lock() {
+        let shared = Shared::new(&Config::default());
+        starting(&shared);
+        let mut ts = TsSocket::default();
+        ts.prebind(Ipv4Addr::LOCALHOST, 0).unwrap();
+        assert!(
+            ts.for_protocol(StreamProtocol::Rtsp, Ipv4Addr::LOCALHOST)
+                .unwrap()
+                .is_none()
+        );
+        assert!(ts.0.is_none());
+        ts.prebind(Ipv4Addr::LOCALHOST, 0).unwrap();
+        mock_camera(
+            &shared,
+            &[("webcam/stop", "{}"), ("webcam/exit", "{}")],
+            |_| {},
+            |mut camera| {
+                camera.wired = true;
+                disconnect(&shared, &mut Some(camera), &mut ts);
+                assert!(ts.0.is_none());
+                assert_eq!(shared.state().fsm.camera, CameraState::Absent);
+            },
+        );
+    }
+
+    #[test]
+    fn keep_alive_rearms_after_response() {
+        let shared = Shared::new(&Config::default());
+        mock_camera(
+            &shared,
+            &[("camera/keep_alive", "{}")],
+            |_| {},
+            |mut camera| {
+                camera.next_keep_alive -= KEEP_ALIVE;
+                let before = Instant::now();
+                camera.step(&shared, &mut TsSocket::default()).unwrap();
+                assert!(camera.next_keep_alive >= before + KEEP_ALIVE);
+            },
+        );
+    }
+
     #[test]
     fn keep_alive_precedes_overdue_poll() {
         let mut camera = Camera::new(network());
@@ -392,6 +629,9 @@ mod tests {
         camera.next_keep_alive = start + KEEP_ALIVE;
         let now = start + Duration::from_millis(2500);
         assert_eq!(camera.next_action(&mut state, now), Some(Action::KeepAlive));
+        for action in [Action::Poll, Action::KeepAlive, Action::Poll] {
+            assert_eq!(camera.next_action(&mut state, now), Some(action));
+        }
         camera.next_keep_alive = now + KEEP_ALIVE;
         assert_eq!(camera.next_action(&mut state, now), Some(Action::Poll));
     }

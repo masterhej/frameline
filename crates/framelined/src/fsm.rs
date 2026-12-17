@@ -60,6 +60,9 @@ pub struct Fsm {
     idle_since: Option<Instant>,
     exited: bool,
     stop_pending: bool,
+    // A failed HTTP request leaves the sensor state uncertain.
+    pub camera_streaming: bool,
+    pub reset_pool_pending: bool,
     retry_at: Option<Instant>,
     backoff: Duration,
     frame_deadline: Option<Instant>,
@@ -76,6 +79,8 @@ impl Fsm {
             idle_since: None,
             exited: false,
             stop_pending: false,
+            camera_streaming: false,
+            reset_pool_pending: false,
             retry_at: None,
             backoff: Duration::from_secs(1),
             frame_deadline: None,
@@ -109,6 +114,7 @@ impl Fsm {
     pub fn disconnected(&mut self) {
         self.frames.advance_generation();
         self.camera = CameraState::Absent;
+        self.camera_streaming = false;
         self.stop_pending = false;
         self.retry_at = None;
         self.frame_deadline = None;
@@ -139,6 +145,7 @@ impl Fsm {
     pub fn privacy(&mut self, enabled: bool) {
         if self.privacy != enabled {
             self.privacy = enabled;
+            self.reset_pool_pending |= enabled;
             self.invalidate();
         }
     }
@@ -167,20 +174,31 @@ impl Fsm {
     }
 
     pub fn exited(&mut self) {
+        self.stopped();
         self.exited = true;
     }
 
     pub fn stopped(&mut self) {
+        self.camera_streaming = false;
         self.stop_pending = false;
         if self.camera == CameraState::Stopping {
             self.camera = CameraState::Ready;
         }
     }
 
-    pub fn started(&mut self, now: Instant) {
+    pub fn started(&mut self, expected_gen: u64, now: Instant) -> bool {
+        if self.camera != CameraState::Starting || self.privacy || self.generation() != expected_gen
+        {
+            return false;
+        }
         self.camera = CameraState::WaitIdr;
         // Includes the TCP listener startup window and first GOP.
         self.frame_deadline = Some(now + Duration::from_secs(7));
+        true
+    }
+
+    pub fn live(&self, generation: u64) -> bool {
+        self.generation() == generation && self.output() == OutputState::Live
     }
 
     pub fn stalled(&self, now: Instant) -> bool {
@@ -238,6 +256,7 @@ impl Fsm {
             CameraState::Ready if wake && !self.privacy => {
                 self.frames.advance_generation();
                 self.camera = CameraState::Starting;
+                self.camera_streaming = true;
                 self.exited = false;
                 Some(Action::Start)
             }
@@ -262,7 +281,7 @@ mod tests {
         let mut f = ready(true);
         assert_eq!(f.tick(0, now), Some(Action::Start));
         assert_eq!(f.output(), OutputState::Waking);
-        f.started(now);
+        f.started(f.generation(), now);
         assert!(!f.decoded(f.generation(), false, now));
         assert!(f.decoded(f.generation(), true, now));
         assert_eq!(f.output(), OutputState::Live);
@@ -277,7 +296,7 @@ mod tests {
             assert_eq!(f.tick(count, at(ms)), None);
         }
         assert_eq!(f.tick(1, at(720)), Some(Action::Start));
-        f.started(at(720));
+        f.started(f.generation(), at(720));
         assert!(f.decoded(f.generation(), true, at(800)));
         assert_eq!(f.tick(0, at(900)), None);
         assert_eq!(f.tick(1, at(1100)), None);
@@ -341,12 +360,52 @@ mod tests {
         assert_eq!(f.tick(1, now), None);
         f.privacy(false);
         assert_eq!(f.tick(0, now), Some(Action::Start));
-        f.started(now);
+        f.started(f.generation(), now);
         assert!(!f.decoded(old, true, now));
         assert_eq!(f.camera, CameraState::WaitIdr);
         f.disconnected();
         assert!(!f.decoded(f.generation(), true, now));
         assert_eq!(f.output(), OutputState::Disconnected);
+    }
+
+    #[test]
+    fn start_completion_cannot_undo_invalidation_or_replace_a_new_start() {
+        for privacy in [true, false] {
+            let mut f = ready(true);
+            let now = Instant::now();
+            assert_eq!(f.tick(0, now), Some(Action::Start));
+            assert!(f.camera_streaming);
+            let old = f.generation();
+            if privacy {
+                f.privacy(true);
+            } else {
+                f.reconfigure();
+            }
+            assert!(!f.started(old, now));
+            assert!(!f.started(f.generation(), now));
+            assert_eq!(f.camera, CameraState::Stopping);
+            assert!(f.camera_streaming);
+            f.stopped();
+            assert!(!f.camera_streaming);
+            f.privacy(false);
+            assert_eq!(f.tick(0, now), Some(Action::Start));
+            assert!(!f.started(old, now));
+            assert!(f.started(f.generation(), now));
+            f.disconnected();
+            assert!(!f.camera_streaming);
+        }
+    }
+
+    #[test]
+    fn pool_reset_survives_fast_privacy_cycles() {
+        let mut f = ready(false);
+        f.privacy(true);
+        f.privacy(false);
+        assert!(std::mem::take(&mut f.reset_pool_pending));
+        f.privacy(true);
+        assert!(std::mem::take(&mut f.reset_pool_pending));
+        f.privacy(true);
+        assert!(!f.reset_pool_pending);
     }
 
     #[test]
@@ -375,6 +434,8 @@ mod tests {
         assert_eq!(f.tick(1, now + Duration::from_millis(999)), None);
         let retry = now + Duration::from_secs(1);
         assert_eq!(f.tick(1, retry), Some(Action::Prepare));
+        assert!(f.camera_streaming);
+        f.stopped();
         f.temperature(false);
         assert_eq!(f.tick(1, retry), None);
         f.privacy(false);
@@ -410,7 +471,7 @@ mod tests {
         assert_eq!(f.tick(0, at(6)), Some(Action::Prepare));
         f.temperature(false);
         assert_eq!(f.tick(0, at(6)), Some(Action::Start));
-        f.started(at(6));
+        f.started(f.generation(), at(6));
         assert_eq!(f.tick(0, at(13)), Some(Action::Stop));
     }
 }

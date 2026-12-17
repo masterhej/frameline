@@ -20,13 +20,14 @@ pub enum IpcError {
     Deserialize(serde_json::Error),
 }
 
-/// Canonical daemon control socket. `/tmp` is only a fallback for sessions that
-/// genuinely have no XDG runtime directory.
-pub fn default_socket_path() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("frameline.sock"),
-        _ => PathBuf::from("/tmp/frameline.sock"),
-    }
+fn runtime_socket(dir: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    dir.filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("frameline.sock"))
+        .ok_or_else(|| "XDG_RUNTIME_DIR is unset, specify --socket PATH".to_owned())
+}
+
+pub fn default_socket_path() -> Result<PathBuf, String> {
+    runtime_socket(std::env::var_os("XDG_RUNTIME_DIR"))
 }
 
 /// Send one newline-delimited JSON request and read one newline-delimited response.
@@ -62,6 +63,16 @@ mod tests {
         AntiFlicker, CameraTelemetry, DaemonStatus, GradeParams, StreamProtocol, WebcamFov,
         WebcamRes,
     };
+
+    #[test]
+    fn missing_or_empty_runtime_has_no_default_socket() {
+        assert!(runtime_socket(None).unwrap_err().contains("--socket"));
+        assert!(runtime_socket(Some("".into())).is_err());
+        assert_eq!(
+            runtime_socket(Some("run".into())).unwrap(),
+            PathBuf::from("run/frameline.sock")
+        );
+    }
 
     static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
 
