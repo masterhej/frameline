@@ -7,6 +7,7 @@ members = [
     "crates/gpcast-pipewire",
     "crates/gpcast-media",
     "crates/gpcast-v4l2",
+    "crates/gpcastd",
 ]
 
 [workspace.package]
