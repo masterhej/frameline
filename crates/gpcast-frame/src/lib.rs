@@ -20,6 +20,21 @@ pub const DEFAULT_FPS_DEN: u32 = 1;
 /// Upper bound for one assembled compressed H.264 access unit (512 KiB).
 pub const MAX_ACCESS_UNIT_BYTES: usize = 512 * 1024;
 
+/// Current `CLOCK_MONOTONIC` timestamp in nanoseconds.
+pub fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid mutable pointer to `libc::timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
+    } else {
+        0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PixelFormat {
