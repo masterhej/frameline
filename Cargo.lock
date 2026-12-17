@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "gpcast"
+version = "0.1.0"
+dependencies = [
+ "gpcast-frame",
+ "gpcast-media",
+ "gpcast-proto",
+ "gpcast-ts",
+ "gpcast-v4l2",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "gpcast-frame"
 version = "0.1.0"
 dependencies = [

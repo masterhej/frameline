@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GoPro Virtual Camera
+Comment=Start the gpcastd GoPro webcam daemon
+Exec=/usr/bin/gpcastd
+Terminal=false
+X-KDE-autostart-phase=2
+OnlyShowIn=KDE;

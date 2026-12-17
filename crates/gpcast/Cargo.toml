@@ -1,0 +1,16 @@
+[package]
+name = "gpcast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line client and direct GoPro webcam probe"
+
+[dependencies]
+gpcast-frame.workspace = true
+gpcast-media.workspace = true
+gpcast-proto.workspace = true
+gpcast-ts.workspace = true
+gpcast-v4l2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

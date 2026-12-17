@@ -1,0 +1,2 @@
+# Disable USB autosuspend for GoPro cameras so webcam streaming is not suspended.
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="2672", TEST=="power/control", ATTR{power/control}="on"

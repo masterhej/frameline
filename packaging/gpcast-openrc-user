@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+# OpenRC user service template for gpcastd.
+
+name="gpcastd"
+description="GoPro HERO13 virtual camera daemon"
+
+: "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR must be set for the user session}"
+
+command="/usr/bin/gpcastd"
+command_background="yes"
+pidfile="${XDG_RUNTIME_DIR}/gpcastd.pid"
+output_log="${XDG_RUNTIME_DIR}/gpcastd.log"
+error_log="${XDG_RUNTIME_DIR}/gpcastd.log"
+
+depend() {
+	after pipewire wireplumber
+}
