@@ -1,0 +1,113 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+
+// One output pixel per invocation. A two-pixel halo supplies both filters.
+// All lanes participate in the barriers, including partial edge workgroups.
+layout(local_size_x=8, local_size_y=8) in;
+layout(std430, binding=0) readonly buffer Source { uint8_t src[]; };
+layout(std430, binding=1) writeonly buffer Bgrx { uint bgrx[]; };
+layout(std430, binding=2) writeonly buffer Nv12 { uint8_t dst[]; };
+layout(push_constant) uniform Params {
+    ivec2 size;
+    ivec2 margin;
+    vec2 origin;
+    vec2 dx;
+    vec2 dy;
+    int fullInput;
+    int bt601;
+    int preserve_full_range_yuv;
+    float deband;
+    float peak;
+    float gain;
+    float contrast;
+    float saturation;
+} p;
+
+shared vec3 raw[144];
+shared vec3 filtered[100];
+shared vec2 chroma[64];
+const int bayer[16] = int[](0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5);
+const vec3 luma = vec3(.2126,.7152,.0722);
+
+vec3 sampleYuv(ivec2 q) {
+    int y = q.y*p.size.x + q.x;
+    int uv = p.size.x*p.size.y + (q.y/2)*p.size.x + (q.x & ~1);
+    return vec3(uint(src[y]),uint(src[uv]),uint(src[uv+1]));
+}
+
+vec3 decode(ivec2 q) {
+    if (any(lessThan(q,p.margin)) || any(greaterThanEqual(q,p.size-p.margin)))
+        return vec3(0);
+    precise vec2 pos = clamp(p.origin + p.dx*q.x + p.dy*q.y, vec2(0), vec2(p.size-1));
+    ivec2 a = ivec2(pos), b = min(a+1,p.size-1);
+    vec2 f = fract(pos);
+    vec3 yuv = mix(mix(sampleYuv(a),sampleYuv(ivec2(b.x,a.y)),f.x),
+                   mix(sampleYuv(ivec2(a.x,b.y)),sampleYuv(b),f.x), f.y);
+    float y = p.fullInput != 0 ? yuv.x/255. : (yuv.x-16.)/219.;
+    vec2 c = (yuv.yz-128.)/(p.fullInput != 0 ? 255. : 224.);
+    vec3 rgb = p.bt601 != 0
+        ? vec3(y+1.402*c.y, y-.344136*c.x-.714136*c.y, y+1.772*c.x)
+        : vec3(y+1.5748*c.y, y-.187324*c.x-.468124*c.y, y+1.8556*c.x);
+    return clamp(rgb,0.,1.);
+}
+
+vec3 deband(int i, ivec2 q) {
+    vec3 center = raw[i];
+    vec3 mean = (raw[i-1]+raw[i+1]+raw[i-12]+raw[i+12])*.25;
+    vec3 delta = clamp(mean-center,-2./255.,2./255.);
+    float noise = (float(bayer[(q.y&3)*4+(q.x&3)])-7.5)/(16.*255.);
+    return clamp(center+p.deband*(delta+noise),0.,1.);
+}
+
+// FidelityFX CAS, sharpen-only cross kernel, per-channel weights.
+// See crates/gpcast-media/LICENSE-CAS for the MIT notice.
+vec3 grade(int i) {
+    vec3 c = filtered[i];
+    vec3 a = filtered[i-1], b = filtered[i+1], d = filtered[i-10], e = filtered[i+10];
+    vec3 lo = min(c,min(min(a,b),min(d,e)));
+    vec3 hi = max(c,max(max(a,b),max(d,e)));
+    vec3 w = p.peak*sqrt(clamp(min(lo,1.-hi)/max(hi,vec3(1e-6)),0.,1.));
+    vec3 rgb = clamp((c+w*(a+b+d+e))/(1.+4.*w),0.,1.);
+    rgb = (rgb*p.gain-.5)*p.contrast+.5;
+    float y = dot(rgb,luma);
+    return clamp(y+(rgb-y)*p.saturation,0.,1.);
+}
+
+// Narrow only at the storage write, avoiding a shaderInt8 dependency.
+uint quantize(float v) {
+    return uint(floor(clamp(v,0.,255.)+.5));
+}
+
+void main() {
+    ivec2 base = ivec2(gl_WorkGroupID.xy)*8;
+    int lane = int(gl_LocalInvocationIndex);
+    for (int i=lane; i<144; i+=64) {
+        ivec2 q = base+ivec2(i%12,i/12)-2;
+        raw[i] = decode(clamp(q,ivec2(0),p.size-1));
+    }
+    barrier();
+    for (int i=lane; i<100; i+=64) {
+        ivec2 q = clamp(base+ivec2(i%10,i/10)-1,ivec2(0),p.size-1);
+        ivec2 local = q-base+2;
+        filtered[i] = deband(local.y*12+local.x,q);
+    }
+    barrier();
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    vec3 rgb = grade((lane/8+1)*10+lane%8+1);
+    float y = dot(rgb,luma);
+    chroma[lane] = (rgb.br-y)/vec2(1.8556,1.5748);
+    barrier();
+    if (any(greaterThanEqual(q,p.size))) return;
+    int index = q.y*p.size.x+q.x;
+    uvec3 bytes = uvec3(floor(rgb*255.+.5));
+    bgrx[index] = 0xff000000u | (bytes.r<<16) | (bytes.g<<8) | bytes.b;
+    bool full = p.preserve_full_range_yuv != 0;
+    dst[index] = uint8_t(quantize(full ? y*255. : 16.+219.*y));
+    if (((q.x|q.y)&1)==0) {
+        vec2 uv = (chroma[lane]+chroma[lane+1]+chroma[lane+8]+chroma[lane+9])*.25;
+        uv = 128.+uv*(full ? 255. : 224.);
+        int i = p.size.x*p.size.y+(q.y/2)*p.size.x+q.x;
+        dst[i] = uint8_t(quantize(uv.x));
+        dst[i+1] = uint8_t(quantize(uv.y));
+    }
+}

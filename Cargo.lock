@@ -13,6 +13,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpcast-media"
+version = "0.1.0"
+dependencies = [
+ "gpcast-frame",
+ "libc",
+]
+
+[[package]]
 name = "gpcast-pipewire"
 version = "0.1.0"
 dependencies = [
