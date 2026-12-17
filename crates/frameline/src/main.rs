@@ -42,7 +42,7 @@ fn main() {
             send_ack(&args.socket, request)
         }
         CliCommand::Stop(args) => send_ack(&args.socket, ControlRequest::Shutdown),
-        CliCommand::Doctor(args) => doctor::run(&args.socket),
+        CliCommand::Doctor(socket) => doctor::run(socket),
     };
 
     if let Err(err) = result {

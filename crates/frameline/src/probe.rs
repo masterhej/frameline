@@ -1,7 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread::sleep;
@@ -16,7 +17,6 @@ use crate::cli::ProbeArgs;
 
 const PROBE_RES: WebcamRes = WebcamRes::P1080;
 const PROBE_FOV: WebcamFov = WebcamFov::Linear;
-const RTSP_PORT: u16 = 554;
 const TS_PORT: u16 = 8554;
 
 #[derive(Debug, Default, Serialize)]
@@ -166,10 +166,25 @@ struct StopGuard<'a> {
     client: &'a GoProClient,
     attempted: StopAttempted,
     errors: StopErrors,
+    armed: bool,
+}
+
+impl StopGuard<'_> {
+    fn attempt(
+        &mut self,
+        capture: impl FnOnce(&GoProClient) -> frameline_proto::Result<()>,
+    ) -> frameline_proto::Result<()> {
+        // Even an HTTP timeout can leave the camera running.
+        self.armed = true;
+        capture(self.client)
+    }
 }
 
 impl Drop for StopGuard<'_> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         self.attempted.set(true);
         if let Err(err) = self.client.stop_webcam() {
             self.errors.borrow_mut().push(err.to_string());
@@ -195,15 +210,45 @@ pub fn run(args: &ProbeArgs) -> Result<(), String> {
     }
 }
 
+fn check_daemon(args: &ProbeArgs) -> Result<(), String> {
+    if args.force {
+        return Ok(());
+    }
+    let socket = crate::cli::resolve_socket(args.socket.clone())?;
+    match UnixStream::connect(&socket) {
+        Ok(_) => Err("framelined is running, stop it before probing or pass --force".into()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(format!(
+            "cannot check framelined at {}: {err}",
+            socket.display()
+        )),
+    }
+}
+
+fn check_temperature(overheating: bool, force: bool) -> Result<(), String> {
+    if overheating && !force {
+        return Err(
+            "camera reports overheating, let it cool before probing or pass --force".into(),
+        );
+    }
+    Ok(())
+}
+
 fn collect_probe(args: &ProbeArgs) -> Result<(ProbeReport, bool), String> {
+    check_daemon(args)?;
     let devices =
         discover_devices().map_err(|err| format!("USB camera discovery failed: {err}"))?;
-    let Some(device) = devices.into_iter().next() else {
-        return Err("no GoPro USB device with vendor ID 2672 found".to_string());
-    };
-    let network = device
-        .resolve_network()
-        .map_err(|err| format!("failed to resolve GoPro USB network: {err}"))?;
+    let network = devices
+        .iter()
+        .find_map(|d| d.resolve_network().ok())
+        .ok_or_else(|| "no GoPro USB camera with a resolved IPv4 network found".to_owned())?;
     let client = GoProClient::new(network.camera_ipv4, network.host_ipv4);
     client
         .disable_wired_usb()
@@ -230,6 +275,7 @@ fn collect_probe(args: &ProbeArgs) -> Result<(ProbeReport, bool), String> {
             camera.battery_percent = state.battery_percent();
             camera.usb_power_connected = state.usb_power_connected();
             camera.overheating = state.overheating();
+            check_temperature(camera.overheating, args.force)?;
             camera.system_busy = state.system_busy();
         }
         Err(err) => warnings.push(format!("camera state query failed: {err}")),
@@ -286,12 +332,13 @@ fn check_preview(client: &GoProClient) -> (PreviewReport, Vec<String>) {
     let stop_attempted: StopAttempted = Rc::new(Cell::new(false));
     let started = Instant::now();
     let outcome = {
-        let _stop_guard = StopGuard {
+        let mut guard = StopGuard {
+            armed: false,
             client,
             attempted: Rc::clone(&stop_attempted),
             errors: Rc::clone(&stop_errors),
         };
-        client.preview_webcam()
+        guard.attempt(GoProClient::preview_webcam)
     };
     debug_assert!(stop_attempted.get());
     let report = match outcome {
@@ -367,24 +414,27 @@ fn probe_rtsp(
     stop_errors: StopErrors,
     stop_attempted: StopAttempted,
 ) -> Result<(), String> {
-    let _stop_guard = StopGuard {
+    let mut guard = StopGuard {
+        armed: false,
         client,
         attempted: stop_attempted,
         errors: stop_errors,
     };
     let start_command = Instant::now();
-    client
-        .start_webcam(PROBE_RES, PROBE_FOV, StreamProtocol::Rtsp)
+    guard
+        .attempt(|client| client.start_webcam(PROBE_RES, PROBE_FOV, StreamProtocol::Rtsp))
         .map_err(|err| format!("webcam RTSP start failed: {err}"))?;
     report.start_command_ms = Some(elapsed_ms(start_command));
 
     let stream_origin = Instant::now();
-    wait_for_rtsp_port(network.camera_ipv4, Duration::from_secs(4))?;
+    let (mut rtsp, connect_ms) = connect_rtsp(
+        network.camera_ipv4,
+        network.host_ipv4,
+        Duration::from_secs(4),
+        RtspTcpClient::connect_with_timeout,
+    )?;
     report.rtsp_port_ready_ms = Some(elapsed_ms(stream_origin));
-    let connect_started = Instant::now();
-    let mut rtsp = RtspTcpClient::connect(network.camera_ipv4, network.host_ipv4)
-        .map_err(|err| format!("bound RTSP TCP connect failed: {err}"))?;
-    report.tcp_connect_ms = Some(elapsed_ms(connect_started));
+    report.tcp_connect_ms = Some(connect_ms);
     rtsp.set_timeout(Some(Duration::from_millis(500)))
         .map_err(|err| format!("failed to configure RTSP timeouts: {err}"))?;
 
@@ -397,7 +447,7 @@ fn probe_rtsp(
     let capture_duration = Duration::from_secs_f64(duration_secs);
     let mut save = open_save(save_path, report)?;
     while capture_started.elapsed() < capture_duration {
-        match rtsp.read_access_unit() {
+        match rtsp.read_access_unit_deadline(capture_started + capture_duration) {
             Ok(au) => {
                 if let Some(file) = save.as_mut() {
                     file.write_all(&au.data)
@@ -412,7 +462,7 @@ fn probe_rtsp(
     let measured_elapsed = capture_started.elapsed();
     report.network_bytes = report.compressed_bytes;
     finish_metrics(report, measured_elapsed);
-    report.sps = rtsp.sps_info().map(|info| SpsReport::new(info));
+    report.sps = rtsp.sps_info().map(SpsReport::new);
     if let Err(err) = rtsp.teardown() {
         // TEARDOWN failure does not prevent the mandatory webcam stop below.
         eprintln!("frameline probe: RTSP teardown failed: {err}");
@@ -440,14 +490,15 @@ fn probe_ts(
         .set_read_timeout(Some(Duration::from_millis(250)))
         .map_err(|err| format!("failed to configure UDP timeout: {err}"))?;
 
-    let _stop_guard = StopGuard {
+    let mut guard = StopGuard {
+        armed: false,
         client,
         attempted: stop_attempted,
         errors: stop_errors,
     };
     let start_command = Instant::now();
-    client
-        .start_webcam(PROBE_RES, PROBE_FOV, StreamProtocol::Ts)
+    guard
+        .attempt(|client| client.start_webcam(PROBE_RES, PROBE_FOV, StreamProtocol::Ts))
         .map_err(|err| format!("webcam MPEG-TS start failed: {err}"))?;
     report.start_command_ms = Some(elapsed_ms(start_command));
     let stream_origin = Instant::now();
@@ -492,7 +543,7 @@ fn probe_ts(
 
     let measured_elapsed = capture_started.elapsed();
     finish_metrics(report, measured_elapsed);
-    report.sps = framer.sps_info().map(|info| SpsReport::new(info));
+    report.sps = framer.sps_info().map(SpsReport::new);
     measure_warm_restart(client, StreamProtocol::Ts, report)?;
     if report.frames == 0 {
         return Err("no MPEG-TS access units were received".to_string());
@@ -520,27 +571,28 @@ fn measure_warm_restart(
     Ok(())
 }
 
-fn wait_for_rtsp_port(camera_ip: Ipv4Addr, timeout: Duration) -> Result<(), String> {
-    let started = Instant::now();
-    let remote = SocketAddr::V4(SocketAddrV4::new(camera_ip, RTSP_PORT));
+fn connect_rtsp<C>(
+    camera: Ipv4Addr,
+    host: Ipv4Addr,
+    timeout: Duration,
+    mut connect: impl FnMut(Ipv4Addr, Ipv4Addr, Duration) -> Result<C, TsError>,
+) -> Result<(C, f64), String> {
+    let deadline = Instant::now() + timeout;
     loop {
-        let remaining = timeout.saturating_sub(started.elapsed());
+        let started = Instant::now();
+        let remaining = deadline.saturating_duration_since(started);
         if remaining.is_zero() {
-            return Err(format!(
-                "camera RTSP port {RTSP_PORT} did not open within {} ms",
-                timeout.as_millis()
-            ));
+            return Err("bound RTSP TCP connect timed out".into());
         }
-        let attempt_timeout = remaining.min(Duration::from_millis(200));
-        match TcpStream::connect_timeout(&remote, attempt_timeout) {
-            Ok(stream) => {
-                drop(stream);
-                return Ok(());
+        match connect(camera, host, remaining.min(Duration::from_millis(200))) {
+            Ok(client) => return Ok((client, elapsed_ms(started))),
+            Err(err) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(format!("bound RTSP TCP connect failed: {err}"));
+                }
+                sleep(Duration::from_millis(50).min(remaining));
             }
-            Err(_err) if started.elapsed() < timeout => {
-                sleep(Duration::from_millis(50).min(remaining))
-            }
-            Err(err) => return Err(format!("camera RTSP port connect failed: {err}")),
         }
     }
 }
@@ -925,6 +977,75 @@ mod tests {
     }
 
     #[test]
+    fn hot_camera_requires_explicit_override() {
+        assert!(check_temperature(true, false).is_err());
+        assert!(check_temperature(false, false).is_ok());
+        assert!(check_temperature(true, true).is_ok());
+    }
+
+    #[test]
+    fn active_daemon_requires_explicit_override() {
+        use std::os::unix::net::UnixListener;
+        let path =
+            std::env::temp_dir().join(format!("frameline-probe-{}.sock", std::process::id()));
+        let mut args = ProbeArgs {
+            socket: Some(path.clone()),
+            ..Default::default()
+        };
+        let listener = UnixListener::bind(&path).unwrap();
+        assert!(check_daemon(&args).is_err());
+
+        args.force = true;
+        assert!(check_daemon(&args).is_ok());
+
+        drop(listener);
+        args.force = false;
+        assert!(check_daemon(&args).is_ok());
+        std::fs::remove_file(path).unwrap();
+        assert!(check_daemon(&args).is_ok());
+    }
+
+    #[test]
+    fn bound_rtsp_retries_return_the_first_connected_socket() {
+        let camera = Ipv4Addr::new(127, 0, 0, 51);
+        let host = Ipv4Addr::new(127, 0, 0, 50);
+        let mut attempts = 0;
+        let (socket, _) = connect_rtsp(
+            camera,
+            host,
+            Duration::from_secs(1),
+            |remote, local, timeout| {
+                assert_eq!((remote, local), (camera, host));
+                assert!(timeout <= Duration::from_millis(200));
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into())
+                } else {
+                    Ok(attempts)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((socket, attempts), (2, 2));
+        assert!(connect_rtsp::<()>(camera, host, Duration::ZERO, |_, _, _| panic!()).is_err());
+    }
+
+    #[test]
+    fn no_stop_before_capture_attempt() {
+        let attempted = Rc::new(Cell::new(false));
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let client = GoProClient::new(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST);
+        drop(StopGuard {
+            armed: false,
+            client: &client,
+            attempted: attempted.clone(),
+            errors: errors.clone(),
+        });
+        assert!(!attempted.get());
+        assert!(errors.borrow().is_empty());
+    }
+
+    #[test]
     fn both_protocol_save_paths_are_distinct() {
         let base = Path::new("capture.h264");
         assert_eq!(
@@ -977,11 +1098,13 @@ mod tests {
         let attempted: StopAttempted = Rc::new(Cell::new(false));
         let errors: StopErrors = Rc::new(RefCell::new(Vec::new()));
         {
-            let _guard = StopGuard {
+            let mut guard = StopGuard {
+                armed: false,
                 client: &client,
                 attempted: Rc::clone(&attempted),
                 errors: Rc::clone(&errors),
             };
+            guard.attempt(|_| Ok(())).unwrap();
             assert!(!clean_final_stop(attempted.get(), &errors.borrow()));
         }
         assert!(attempted.get());
@@ -999,11 +1122,13 @@ mod tests {
         let attempted: StopAttempted = Rc::new(Cell::new(false));
         let errors: StopErrors = Rc::new(RefCell::new(Vec::new()));
         {
-            let _guard = StopGuard {
+            let mut guard = StopGuard {
+                armed: false,
                 client: &client,
                 attempted: Rc::clone(&attempted),
                 errors: Rc::clone(&errors),
             };
+            guard.attempt(|_| Ok(())).unwrap();
         }
         assert!(attempted.get());
         assert_eq!(errors.borrow().len(), 1);

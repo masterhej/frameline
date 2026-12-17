@@ -22,6 +22,9 @@ pub struct Queue {
 impl Queue {
     fn push(&self, au: AccessUnit) {
         let mut units = self.units.lock().unwrap();
+        if au.is_idr && au.has_sps && au.has_pps && !corrupt(&au) {
+            units.retain(|queued| queued.generation != au.generation);
+        }
         if units.len() == CAPACITY {
             units.pop_front();
         }
@@ -74,37 +77,6 @@ impl SessionSlot {
     }
 }
 
-// Register only for the blocking connect, including cleanup on unwind.
-struct ConnectGuard<'a>(&'a Shared);
-
-impl<'a> ConnectGuard<'a> {
-    fn register(shared: &'a Shared, generation: u64) -> Self {
-        // SAFETY: pthread_self returns the calling thread's live identifier.
-        *shared.connecting.lock().unwrap() = Some((unsafe { libc::pthread_self() }, generation));
-        Self(shared)
-    }
-}
-
-impl Drop for ConnectGuard<'_> {
-    fn drop(&mut self) {
-        *self.0.connecting.lock().unwrap() = None;
-    }
-}
-
-// The FSM invalidates a stalled startup. Never signal a current connect:
-// SIGUSR1 could arrive after connect(2) returns, during the RTSP handshake.
-pub fn interrupt_connect(shared: &Shared) {
-    let active = shared.connecting.lock().unwrap();
-    if let Some((thread, generation)) = *active
-        && (shared.stopping() || shared.state().fsm.generation() != generation)
-    {
-        // SAFETY: T1 clears its registration under this same lock before exit.
-        unsafe {
-            libc::pthread_kill(thread, libc::SIGUSR1);
-        }
-    }
-}
-
 impl Session {
     fn current(&self, shared: &Shared) -> bool {
         !shared.stopping() && shared.state().fsm.generation() == self.generation
@@ -122,13 +94,13 @@ impl Session {
     fn rtsp(&self, shared: &Shared) -> Result<(), frameline_ts::Error> {
         self.rtsp_with(
             shared,
-            || RtspTcpClient::connect(self.camera, self.host),
+            || RtspTcpClient::connect_with_timeout(self.camera, self.host, IO_TIMEOUT),
             |client| {
                 client.set_timeout(Some(IO_TIMEOUT))?;
                 client.set_generation(self.generation);
                 client.start()
             },
-            RtspTcpClient::read_access_unit,
+            |client| client.read_access_unit_deadline(Instant::now() + IO_TIMEOUT),
         )
     }
 
@@ -141,10 +113,7 @@ impl Session {
     ) -> Result<(), frameline_ts::Error> {
         let deadline = Instant::now() + Duration::from_secs(4);
         while self.current(shared) {
-            let result = {
-                let _guard = ConnectGuard::register(shared, self.generation);
-                connect()
-            };
+            let result = connect();
             if !self.current(shared) {
                 break;
             }
@@ -247,10 +216,15 @@ pub fn run(shared: &Shared) {
             None => session.rtsp(shared),
         };
         if let Err(err) = result {
-            let mut state = shared.state();
-            if state.fsm.generation() == session.generation && !shared.stopping() {
-                eprintln!("stream failed: {err}");
+            let failed = shared.transition(|state| {
+                if state.fsm.generation() != session.generation || shared.stopping() {
+                    return false;
+                }
                 state.fsm.failed(Instant::now());
+                true
+            });
+            if failed {
+                eprintln!("stream failed: {err}");
             }
         }
     }
@@ -294,14 +268,32 @@ mod tests {
         std::io::Error::from(kind).into()
     }
 
+    fn started_session(shared: &Shared, now: Instant) -> Session {
+        let mut state = shared.state();
+        let fsm = &mut state.fsm;
+        fsm.always_on = true;
+        fsm.connected();
+        fsm.temperature(false);
+        fsm.tick(0, now);
+        assert!(fsm.started(fsm.generation(), now));
+        session(fsm.generation())
+    }
+
     #[test]
-    fn connect_registration_is_scoped_to_one_attempt() {
+    fn superseded_during_connect_skips_handshake() {
         let shared = Shared::new(&Default::default());
-        {
-            let _guard = ConnectGuard::register(&shared, 42);
-            assert_eq!(shared.connecting.lock().unwrap().unwrap().1, 42);
-        }
-        assert!(shared.connecting.lock().unwrap().is_none());
+        let stream = started_session(&shared, Instant::now());
+        stream
+            .rtsp_with(
+                &shared,
+                || {
+                    shared.transition(|state| state.fsm.privacy(true));
+                    Ok(())
+                },
+                |_| panic!("obsolete handshake"),
+                |_| panic!("obsolete read"),
+            )
+            .unwrap();
     }
 
     #[test]
@@ -313,8 +305,7 @@ mod tests {
         };
 
         let shared = Shared::new(&Default::default());
-        let stream = session(shared.state().fsm.generation());
-        shared.state().fsm.started(Instant::now());
+        let stream = started_session(&shared, Instant::now());
         let (client, peer) = UnixStream::pair().unwrap();
         let mut client = Some(File::from(OwnedFd::from(client)));
         peer.set_nonblocking(true).unwrap();
@@ -327,9 +318,7 @@ mod tests {
                 |_| {
                     // The replacement has already reached WaitIdr by the time
                     // the old socket returns from its last blocking read.
-                    let mut state = shared.state();
-                    state.fsm.frames.advance_generation();
-                    state.fsm.started(Instant::now());
+                    started_session(&shared, Instant::now());
                     Err(read_error(ErrorKind::TimedOut))
                 },
             )
@@ -343,14 +332,12 @@ mod tests {
     #[test]
     fn interrupted_connect_and_start_retry_on_fresh_sockets() {
         let shared = Shared::new(&Default::default());
-        let stream = session(shared.state().fsm.generation());
-        shared.state().fsm.started(Instant::now());
+        let stream = started_session(&shared, Instant::now());
         let mut attempts = 0;
         stream
             .rtsp_with(
                 &shared,
                 || {
-                    assert!(shared.connecting.lock().unwrap().is_some());
                     attempts += 1;
                     match attempts {
                         1 => Err(read_error(ErrorKind::Interrupted)),
@@ -358,13 +345,10 @@ mod tests {
                         _ => panic!("unexpected reconnect"),
                     }
                 },
-                |attempt| {
-                    assert!(shared.connecting.lock().unwrap().is_none());
-                    match *attempt {
-                        2 => Err(read_error(ErrorKind::Interrupted)),
-                        3 => Ok(()),
-                        _ => panic!("reused interrupted connection"),
-                    }
+                |attempt| match *attempt {
+                    2 => Err(read_error(ErrorKind::Interrupted)),
+                    3 => Ok(()),
+                    _ => panic!("reused interrupted connection"),
                 },
                 |attempt| {
                     assert_eq!(*attempt, 3);
@@ -380,8 +364,7 @@ mod tests {
     #[test]
     fn ts_rechecks_generation_after_receive() {
         let shared = Shared::new(&Default::default());
-        let stream = session(shared.state().fsm.generation());
-        shared.state().fsm.started(Instant::now());
+        let stream = started_session(&shared, Instant::now());
         let mut reads = 0;
         stream
             .read_ts(&shared, |_| {
@@ -409,8 +392,7 @@ mod tests {
     #[test]
     fn mock_rtsp_delayed_idr_survives_500ms_read_timeout() {
         let shared = Shared::new(&Default::default());
-        let stream = session(shared.state().fsm.generation());
-        shared.state().fsm.started(Instant::now());
+        let stream = started_session(&shared, Instant::now());
         let mut reads = 0;
         stream
             .read_rtsp(&shared, || {
@@ -452,9 +434,8 @@ mod tests {
     fn rtsp_and_ts_retries_expire_at_startup_and_live_deadlines() {
         for (live, seconds) in [(false, 7), (true, 3)] {
             let shared = Shared::new(&Default::default());
-            let stream = session(shared.state().fsm.generation());
             let start = Instant::now() - Duration::from_secs(seconds);
-            shared.state().fsm.started(start);
+            let stream = started_session(&shared, start);
             if live {
                 assert!(shared.state().fsm.decoded(stream.generation, true, start));
             }
@@ -478,6 +459,27 @@ mod tests {
                 assert!(matches!(result, Err(frameline_ts::Error::Io(_))));
             }
         }
+    }
+
+    #[test]
+    fn clean_idr_only_supersedes_its_own_backlog() {
+        let queue = Queue::default();
+        let mut au = crate::media::black_idr();
+        queue.push(au.clone());
+        au.generation += 1;
+        queue.push(au.clone());
+        au.corrupt = true;
+        queue.push(au.clone());
+        au.corrupt = false;
+        au.has_pps = false;
+        queue.push(au.clone());
+        assert_eq!(queue.units.lock().unwrap().len(), 4);
+        au.has_pps = true;
+        au.seq = 9;
+        queue.push(au);
+        assert_eq!(queue.pop().unwrap().generation, 1);
+        assert_eq!(queue.pop().unwrap().seq, 9);
+        assert!(queue.units.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -32,7 +32,7 @@ impl Timings {
 // A separate, immutable black surface clears the last camera texture on OBS
 // transitions. The media crate exports DMA-BUFs only from decoded pictures,
 // so use its 64x64 limited-black H.264 test picture in an isolated decoder.
-fn black_idr() -> AccessUnit {
+pub(crate) fn black_idr() -> AccessUnit {
     AccessUnit {
         generation: 1,
         seq: 0,
@@ -65,6 +65,14 @@ fn black_slate(selector: GpuSelector) -> Option<DmaBuf> {
     }
 }
 
+fn sink_grade(requested: GradeParams) -> GradeParams {
+    // Both NV12 sinks negotiate limited range. Quantize once in the grader.
+    GradeParams {
+        preserve_full_range_yuv: false,
+        ..requested
+    }
+}
+
 pub fn run(shared: &Shared, config: &Config, mut obs: DmaBufBroadcaster) {
     let selector = GpuSelector {
         drm_device: config.drm_device.clone(),
@@ -88,9 +96,12 @@ pub fn run(shared: &Shared, config: &Config, mut obs: DmaBufBroadcaster) {
     let (mut frames, mut bytes) = (0, 0);
     let mut seq = 0;
     while !shared.stopping() {
+        // Take the AU before sampling the reset latch. An AU arriving after
+        // a privacy cycle must never be graded into the previous pool.
+        let pending = shared.queue.pop();
         let clients = obs.client_count() as u32;
         let now = Instant::now();
-        let (output, clients_changed) = {
+        let (output, clients_changed, reset_pool, recycled) = {
             let mut state = shared.state();
             let clients_changed = clients != state.obs;
             state.obs = clients;
@@ -103,25 +114,39 @@ pub fn run(shared: &Shared, config: &Config, mut obs: DmaBufBroadcaster) {
                 bytes = stats.bytes_rx;
                 sample = now;
             }
-            (state.fsm.output(), clients_changed)
+            (
+                state.fsm.output(),
+                clients_changed,
+                std::mem::take(&mut state.fsm.reset_pool_pending),
+                state.recycled_nv12.take(),
+            )
         };
-        if clients > 0
-            && output.slate().is_some()
-            && let Some(buf) = &black
-            && (previous != Some(output) || clients_changed || now >= refresh)
+        if reset_pool
+            || (output.slate().is_some()
+                && (previous != Some(output) || clients_changed || now >= refresh))
         {
-            obs.publish(buf, seq, DmaBufWireMsg::FLAG_SLATE);
+            obs.publish_slate_clear(seq);
             seq += 1;
+            if let Some(buf) = &black {
+                obs.publish(buf, seq, DmaBufWireMsg::FLAG_SLATE);
+                seq += 1;
+            }
             refresh = now + Duration::from_millis(200);
         }
+        if reset_pool {
+            pipeline.reset_gpu_pool();
+        }
+        if let Some(data) = recycled {
+            pipeline.recycle_nv12(data);
+        }
         previous = Some(output);
-        let Some(au) = shared.queue.pop() else {
+        let Some(au) = pending else {
             continue;
         };
         let clean_idr = au.is_idr && au.has_sps && au.has_pps;
         let grade = {
             let mut state = shared.state();
-            if state.fsm.generation() != au.generation {
+            if state.fsm.generation() != au.generation || state.fsm.privacy || shared.stopping() {
                 continue;
             }
             if corrupt(&au) {
@@ -133,7 +158,7 @@ pub fn run(shared: &Shared, config: &Config, mut obs: DmaBufBroadcaster) {
             if !clean_idr && expected != Some((au.generation, au.seq)) {
                 continue;
             }
-            state.grade
+            sink_grade(state.grade)
         };
         let start = Instant::now();
         let Some(frame) = pipeline.decode_and_grade(&au, &grade) else {
@@ -144,6 +169,10 @@ pub fn run(shared: &Shared, config: &Config, mut obs: DmaBufBroadcaster) {
         expected = Some((au.generation, au.seq + 1));
         let mut state = shared.state();
         if !state.fsm.decoded(au.generation, clean_idr, Instant::now()) {
+            drop(state);
+            obs.publish_slate_clear(seq);
+            seq += 1;
+            pipeline.recycle_nv12(frame.nv12.data);
             continue;
         }
         state.stats.frames_decoded += 1;
@@ -157,27 +186,149 @@ pub fn run(shared: &Shared, config: &Config, mut obs: DmaBufBroadcaster) {
         };
         let published_to_obs = if let Bgrx::DmaBuf(buf) = &frame.bgrx {
             drop(state);
-            let sent = obs.publish(buf, seq, 0);
+            let sent = shared.publish_live(au.generation, || obs.publish(buf, seq, 0));
             seq += 1;
             state = shared.state();
-            sent > 0
+            sent.is_some_and(|count| count > 0)
         } else {
             false
         };
+        if shared.stopping() || !state.fsm.live(au.generation) {
+            drop(state);
+            obs.publish_slate_clear(seq);
+            seq += 1;
+            pipeline.recycle_nv12(frame.nv12.data);
+            continue;
+        }
         if published_to_obs {
             state.stats.frames_published += 1;
         }
-        // Generation may have changed during OBS I/O. Only update the
-        // delivery marker alongside an accepted mailbox frame.
+        // Store the delivery marker alongside the accepted mailbox frame.
         if state.fsm.frames.publish(au.generation, frame.nv12) {
             state.published_to_obs = published_to_obs;
         }
     }
+    obs.publish_slate_clear(seq);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_gate_excludes_invalidation_without_holding_status_lock() {
+        let shared = Shared::new(&Config {
+            always_on: true,
+            ..Default::default()
+        });
+        let generation = shared.transition(|state| {
+            let fsm = &mut state.fsm;
+            let now = Instant::now();
+            fsm.connected();
+            fsm.temperature(false);
+            fsm.tick(0, now);
+            let generation = fsm.generation();
+            assert!(fsm.started(generation, now));
+            assert!(fsm.decoded(generation, true, now));
+            generation
+        });
+        assert!(shared.publish_live(generation - 1, || panic!()).is_none());
+        assert!(
+            shared
+                .publish_live(generation, || {
+                    assert!(shared.publish_gate.try_lock().is_err());
+                    assert!(shared.state.try_lock().is_ok());
+                })
+                .is_some()
+        );
+        shared.transition(|state| state.fsm.privacy(true));
+        assert!(shared.publish_live(generation, || panic!()).is_none());
+        let current = shared.state().fsm.generation();
+        assert!(shared.publish_live(current, || panic!()).is_none());
+        assert_eq!(shared.state().stats.frames_published, 0);
+    }
+
+    #[test]
+    fn cpu_only_obs_receives_disconnect_privacy_and_final_clear() {
+        use std::{
+            io::Read,
+            os::{
+                fd::FromRawFd,
+                unix::{ffi::OsStrExt, net::UnixStream},
+            },
+        };
+        let config = Config {
+            drm_device: Some("missing-render-node".into()),
+            ..Default::default()
+        };
+        let shared = Shared::new(&config);
+        let path =
+            std::env::temp_dir().join(format!("frameline-clear-{}.sock", std::process::id()));
+        let obs = DmaBufBroadcaster::bind_at(&path).unwrap();
+        // SAFETY: create a fresh packet socket and transfer sole ownership to
+        // the stream wrapper for timed reads. The zeroed address is terminated.
+        let mut client = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0);
+            let client = UnixStream::from_raw_fd(fd);
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as _;
+            let bytes = path.as_os_str().as_bytes();
+            assert!(bytes.len() < addr.sun_path.len());
+            for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+                *dst = *src as _;
+            }
+            assert_eq!(
+                libc::connect(
+                    fd,
+                    (&raw const addr).cast(),
+                    size_of::<libc::sockaddr_un>() as _
+                ),
+                0
+            );
+            client
+        };
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut read_clear = || {
+            let mut buf = [0; 48];
+            client.read_exact(&mut buf)?;
+            Ok::<_, std::io::Error>(DmaBufWireMsg::from_ne_bytes(buf))
+        };
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run(&shared, &config, obs));
+            let initial = read_clear();
+            shared.transition(|state| state.fsm.privacy(true));
+            let privacy = read_clear();
+            shared.stop();
+            worker.join().unwrap();
+            let final_clear = read_clear().unwrap();
+            let initial = initial.unwrap();
+            let privacy = privacy.unwrap();
+            assert!(initial.seq < privacy.seq && privacy.seq < final_clear.seq);
+            for msg in [initial, privacy, final_clear] {
+                assert_eq!(msg.flags, DmaBufWireMsg::FLAG_SLATE);
+                assert_eq!((msg.width, msg.height), (0, 0));
+            }
+            assert!(!shared.state().fsm.reset_pool_pending);
+        });
+    }
+
+    #[test]
+    fn nv12_is_graded_directly_to_limited_range() {
+        let requested = GradeParams {
+            preserve_full_range_yuv: true,
+            zoom: 1.2,
+            ..Default::default()
+        };
+        let effective = sink_grade(requested);
+        assert_eq!(effective.zoom, requested.zoom);
+        let frame = MediaPipeline::cpu()
+            .decode_and_grade(&black_idr(), &effective)
+            .unwrap();
+        assert_eq!(frame.nv12.meta.color, frameline_pipewire::VIDEO.color);
+    }
+
     #[test]
     fn privacy_flushes_pending_frame_and_rejects_in_flight_decode() {
         let shared = Shared::new(&Config {
@@ -190,7 +341,7 @@ mod tests {
         fsm.connected();
         fsm.temperature(false);
         fsm.tick(0, now);
-        fsm.started(now);
+        fsm.started(fsm.generation(), now);
         let mut au = black_idr();
         au.generation = fsm.generation();
         let frame = MediaPipeline::cpu()
