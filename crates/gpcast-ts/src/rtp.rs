@@ -24,10 +24,12 @@ struct RtpView {
 /// Single NAL (types 1–23), STAP-A (24) and FU-A (28) are reassembled into
 /// Annex-B access units and emitted when the RTP marker bit is set.
 ///
-/// HERO13 sends each picture as FU-A with `orig_type == 0`. The reassembled
-/// payload is a video PES packet (`00 00 01 E0 …`) followed by Annex-B NALs.
-/// The PES header is removed and its 33-bit PTS is kept, so the access unit
-/// contains no NAL type 0.
+/// HERO13 passes each picture as a raw video PES packet (`00 00 01 E0 …`).
+/// A picture that fits in one RTP packet is a single NAL unit whose payload
+/// is those PES bytes (`nal_type == 0`). A larger picture is FU-A with
+/// `orig_type == 0`: RFC 6184 consumes the leading `0x00` of the start code,
+/// so the start fragment begins `00 01 E0 …`. The PES header is removed and
+/// its 33-bit PTS is kept, so the access unit contains no NAL type 0.
 #[derive(Debug)]
 pub struct RtpH264Depacketizer {
     aus: AuAssembler,
@@ -89,6 +91,8 @@ impl RtpH264Depacketizer {
         }
         let nal_type = rtp.payload[0] & 0x1F;
         match nal_type {
+            // HERO13 single-packet picture: payload is the raw video PES.
+            0 => self.consume_pes(&rtp.payload),
             1..=23 => self.append_nal(&rtp.payload),
             24 => self.stap_a(&rtp.payload)?,
             28 => self.fu_a(&rtp.payload, rtp.marker)?,
@@ -160,7 +164,12 @@ impl RtpH264Depacketizer {
         if start {
             let mut buf = Vec::new();
             // orig_type 0 is the HERO13 PES carrier, not a real NAL header.
-            if orig != 0 {
+            // Live FU-A folds PES byte 0 into the indicator, so the start
+            // fragment begins `00 01 Ex`. Put that byte back unless this
+            // fragment already contains the full `00 00 01` start code
+            // (synthetic fixtures, and any sender that did not strip it).
+            let already_start_code = orig == 0 && frag.starts_with(&[0x00, 0x00, 0x01]);
+            if !already_start_code {
                 mark_corrupt |= extend_capped(&mut buf, &[(indicator & 0xE0) | orig]);
             }
             mark_corrupt |= extend_capped(&mut buf, frag);
@@ -196,19 +205,25 @@ impl RtpH264Depacketizer {
             return;
         };
         if fu.orig == 0 {
-            match strip_pes(&fu.buf) {
-                Some(pes) => {
-                    if let Some(pts) = pes.pts_33 {
-                        self.pending_pts = Some(pts);
-                        self.pending_is_33 = true;
-                    }
-                    self.au_buf.clear();
-                    self.append_bytes(&pes.elementary);
-                }
-                None => self.corrupt = true,
-            }
+            self.consume_pes(&fu.buf);
         } else {
             self.append_nal(&fu.buf);
+        }
+    }
+
+    /// Strip a video PES packet into Annex-B and keep its 33-bit PTS.
+    /// Anything else with NAL type 0 stays corrupt.
+    fn consume_pes(&mut self, pes: &[u8]) {
+        match strip_pes(pes) {
+            Some(stripped) => {
+                if let Some(pts) = stripped.pts_33 {
+                    self.pending_pts = Some(pts);
+                    self.pending_is_33 = true;
+                }
+                self.au_buf.clear();
+                self.append_bytes(&stripped.elementary);
+            }
+            None => self.corrupt = true,
         }
     }
 
@@ -294,6 +309,7 @@ mod tests {
     use crate::annexb::scan_annex_b_au;
     use crate::pts::pes_video;
     use crate::sps::HERO13_SPS;
+    use gpcast_frame::AccessUnit;
 
     fn rtp(payload: &[u8], marker: bool, seq: u16, ts: u32) -> Vec<u8> {
         let mut packet = Vec::with_capacity(12 + payload.len());
@@ -413,6 +429,107 @@ mod tests {
         assert_eq!(info.profile_level(), "High@L4.2");
         assert_eq!(info.colour_primaries, Some(1));
         assert!(dep.cached_pps().is_some());
+    }
+
+    fn hero13_es() -> Vec<u8> {
+        let mut es = vec![0, 0, 0, 1, 0x09, 0x10];
+        es.extend_from_slice(&[0, 0, 0, 1]);
+        es.extend_from_slice(HERO13_SPS);
+        es.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80]);
+        es.extend_from_slice(&[0, 0, 0, 1, 0x06, 0x05, 0x00]);
+        es.extend_from_slice(&[0, 0, 0, 1, 0x65, 0xB8, 0x20, 0x01]);
+        es
+    }
+
+    fn assert_hero13_picture(au: &AccessUnit, es: &[u8], pts: u64) {
+        assert_eq!(au.data, es);
+        assert_eq!(au.pts_90k, Some(pts));
+        assert!(au.is_idr && au.has_sps && au.has_pps);
+        assert!(!au.corrupt);
+        let scan = scan_annex_b_au(&au.data);
+        assert!(scan.nals.iter().all(|n| n.nal_type != 0));
+        assert!(scan.nals.iter().any(|n| n.nal_type == 5));
+        assert!(scan.nals.iter().any(|n| n.nal_type == 7));
+    }
+
+    #[test]
+    fn hero13_fu_a_wire_reconstructs_stripped_pes_byte() {
+        let es = hero13_es();
+        let pes = pes_video(Some(180_000), &es);
+        assert!(pes.starts_with(&[0x00, 0x00, 0x01, 0xE0]));
+        // RFC 6184 consumed PES byte 0 into the FU indicator/header.
+        let carried = &pes[1..];
+        assert!(carried.starts_with(&[0x00, 0x01, 0xE0]));
+
+        let mut dep = RtpH264Depacketizer::new();
+        let chunks: Vec<&[u8]> = carried.chunks(16).collect();
+        assert!(
+            chunks.len() >= 3,
+            "fixture must cover start, middle, and end fragments"
+        );
+        let last = chunks.len() - 1;
+        let mut au = None;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut header = 0u8;
+            if i == 0 {
+                header |= 0x80;
+            }
+            if i == last {
+                header |= 0x40;
+            }
+            let mut payload = vec![0x1C, header];
+            payload.extend_from_slice(chunk);
+            if i == 0 {
+                assert_eq!(payload[0], 0x1C);
+                assert_eq!(payload[1] & 0x80, 0x80);
+                assert!(payload[2..].starts_with(&[0x00, 0x01, 0xE0]));
+            }
+            if i == last {
+                assert_eq!(payload[1] & 0x40, 0x40);
+            }
+            let marker = i == last;
+            let pushed = dep
+                .push(&rtp(&payload, marker, 40 + i as u16, 4_321))
+                .unwrap();
+            if i != last {
+                assert!(pushed.is_none());
+            } else {
+                au = pushed;
+            }
+        }
+        let au = au.expect("marker emits AU");
+        assert_hero13_picture(&au, &es, 180_000);
+        assert_ne!(au.pts_90k, Some(4_321));
+    }
+
+    #[test]
+    fn hero13_single_packet_pes_nal_type_0() {
+        let es = hero13_es();
+        let pes = pes_video(Some(270_000), &es);
+        assert!(pes.starts_with(&[0x00, 0x00, 0x01, 0xE0]));
+        assert_eq!(pes[0] & 0x1F, 0);
+
+        let mut dep = RtpH264Depacketizer::new();
+        let au = dep
+            .push(&rtp(&pes, true, 1, 99))
+            .unwrap()
+            .expect("marker emits AU");
+        assert_hero13_picture(&au, &es, 270_000);
+        assert_ne!(au.pts_90k, Some(99));
+    }
+
+    #[test]
+    fn nal_type_0_without_video_pes_marks_corrupt() {
+        let mut dep = RtpH264Depacketizer::new();
+        assert!(dep.push(&rtp(&[0x09, 0x50], false, 1, 7)).unwrap().is_none());
+        let au = dep
+            .push(&rtp(&[0x00, 0x00, 0x01, 0xBA], true, 2, 7))
+            .unwrap()
+            .unwrap();
+        assert!(au.corrupt);
+        assert!(!au.is_idr);
+        let scan = scan_annex_b_au(&au.data);
+        assert!(scan.nals.iter().all(|n| n.nal_type != 0));
     }
 
     #[test]
