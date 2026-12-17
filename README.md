@@ -1,61 +1,58 @@
 # gpcast
 
-`gpcast` turns a USB-connected GoPro HERO13 Black into a low-latency Linux camera for OBS Studio, PipeWire Camera applications, and optional `v4l2loopback` consumers. It is designed for an unprivileged KDE Wayland user session and does not require systemd.
+`gpcast` turns a USB-connected GoPro HERO13 Black into a low-latency 1080p30 Linux webcam with hardware VA-API decode, fused Vulkan compute debanding + AMD FidelityFX CAS sharpening, zero-copy OBS Studio DMA-BUF integration, permanent PipeWire Camera support, and automatic `v4l2loopback` mirroring for Discord and legacy V4L2 apps.
 
-## Build
+## One-Click Install
 
-Rust 2024, a C compiler, `pkg-config`, FFmpeg/libva development headers, Vulkan headers, `glslc`, and PipeWire development headers are required for the full workspace.
+### From a downloaded release bundle (`gpcast-linux-x86_64.tar.gz`)
+1. Extract the archive.
+2. Double-click **`Install GoPro Webcam.desktop`** (or run `./install.sh`).
 
+### From a source checkout
 ```sh
-cargo build --release -p gpcastd -p gpcast
+./install.sh
+```
+*(Or build a redistributable one-click release tarball with `make bundle`, producing `dist/gpcast-linux-x86_64.tar.gz`.)*
+
+### What the one-click installer sets up automatically
+- Installs `gpcast`, `gpcastd`, and the **GoPro Webcam (gpcast)** desktop control app (`gpcast-ui`) to `~/.local/bin/` (building from source automatically if prebuilt binaries are absent).
+- Builds and installs the zero-copy OBS Studio plugin (`obs-gpcast.so`) into your native and Flatpak OBS user plugin directories.
+- Installs a custom icon, Start Menu app entry (`GoPro Webcam (gpcast)` with quick actions), and universal login autostart (`~/.config/autostart/gpcast.desktop`).
+- Prompts once via your desktop password dialog (`pkexec`, or `sudo` in a terminal) to install `v4l2loopback` across Arch/Artix (`pacman`), Debian/Ubuntu (`apt`), Fedora (`dnf`), and openSUSE (`zypper`), enable persistent boot autoload (OpenRC and systemd), and install the GoPro USB autosuspend udev rule (`packaging/99-gpcast.rules`). Canceling that prompt still leaves PipeWire Camera and OBS Zero-Copy fully working.
+- Starts `gpcastd` immediately in on-demand mode: USB networking (`ipv4.never-default yes`) is configured automatically via NetworkManager, `v4l2loopback` hot-attaches automatically whenever loaded, and the camera wakes when an app opens it and stops 15 s after the last consumer closes.
+
+To remove all user-installed files later:
+```sh
+./install.sh --uninstall
 ```
 
-For the CLI alone:
+## Using in OBS Studio, Browsers, and Discord
+
+- **OBS Studio (zero-copy GPU):** Add Source → **`GoPro HERO13 (gpcast Zero-Copy)`** (imports the GPU DMA-BUF texture directly with zero CPU frame copy).
+- **OBS Studio / Firefox / Chromium / Zoom (PipeWire):** Select **`GoPro HERO13 Black`** in the PipeWire / desktop portal camera chooser (1920×1080 NV12, 30 fps, explicit BT.709 colorimetry).
+- **Discord & legacy V4L2 apps:** Select **`GoPro HERO13 Black`** (`/dev/video*`) once `v4l2loopback` is enabled.
+- **Desktop controls:** Open **`GoPro Webcam (gpcast)`** from your application menu (or right-click it for quick Privacy Shutter / Enable V4L2 / Restart / Stop actions).
+
+## Build Requirements (Source Builds Only)
+
+Rust 2024, a C compiler, `pkg-config`, FFmpeg/libva development headers, `glslc`, PipeWire development headers, and OBS Studio headers (for `obs/obs-gpcast.so`). Vulkan 1.4 headers are bundled in `crates/gpcast-media/ffi/include/vulkan/` as a fallback when system headers are absent.
 
 ```sh
-cargo build --release -p gpcast
+make            # Build release binaries + OBS zero-copy plugin
+make test       # Run full workspace test suite
+make install    # Run ./install.sh
+make bundle     # Create dist/gpcast-linux-x86_64.tar.gz one-click release archive
 ```
 
-Install the binaries into the system path used by the packaging files:
+## Camera & Network Details
 
-```sh
-sudo install -Dm755 target/release/gpcast /usr/bin/gpcast
-sudo install -Dm755 target/release/gpcastd /usr/bin/gpcastd
-```
+- Connect the HERO13 Black over USB (`cdc_ncm`). `gpcastd` automatically detects the GoPro USB interface (VID `2672`), creates/activates a `gpcast-<iface>` NetworkManager profile with `ipv4.never-default yes` (so your internet default route is never hijacked; pass `--no-nmcli` to disable), and derives the camera control endpoint `<subnet>.51` dynamically.
+- Default transport is RTSP over TCP (`track0` interleaved), which works without opening host UDP firewall ports. Optional UDP MPEG-TS (`--protocol ts`, port 8554) is also supported.
+- **GoPro Labs tips:** GoPro Labs firmware exposes power and wake behaviors (`EVBS`, `WAKE=2`) that can further improve USB startup; verify cold start, warm restart, battery drain, and thermal behavior with `gpcast probe --json`.
 
-If only the CLI was built, install just the `gpcast` line. Run a direct hardware probe before configuring the daemon:
+## OpenRC User Service (Optional Alternative to Desktop Autostart)
 
-```sh
-gpcast probe --protocol both --duration 5 --json
-```
-
-## Camera setup
-
-1. Connect the HERO13 Black over USB. The camera uses USB CDC-NCM; the host receives an IPv4 address on the camera subnet and the camera control endpoint is the subnet address ending in `.51`.
-2. Do not hardcode the host address: it may not end in `.50`. `gpcast` discovers the interface address dynamically.
-3. Install the udev rule to disable USB autosuspend for GoPro vendor ID `2672`:
-
-   ```sh
-   sudo install -m 0644 packaging/99-gpcast.rules /etc/udev/rules.d/99-gpcast.rules
-   sudo udevadm control --reload
-   sudo udevadm trigger
-   ```
-
-4. If the interface is down, create or activate a NetworkManager profile with `ipv4.never-default yes`; the camera network must never replace the host default route.
-
-### GoPro Labs tips
-
-GoPro Labs firmware exposes power and wake behaviors that can make USB webcam startup feel faster. In particular, evaluate `EVBS` and `WAKE=2` with `gpcast probe --json` on the exact camera firmware in use. Treat these settings as power-policy changes: verify cold start, warm `/stop` to `/start` latency, battery drain, and thermal behavior before relying on them.
-
-## Daemon startup
-
-For KDE autostart, install the desktop entry:
-
-```sh
-install -Dm644 packaging/gpcast.desktop ~/.config/autostart/gpcast.desktop
-```
-
-For an OpenRC user service, copy the template into the user service directory and enable it. The exact user-service command layout can vary by distribution; on a conventional OpenRC user setup:
+If you prefer an OpenRC user service instead of `~/.config/autostart/gpcast.desktop`:
 
 ```sh
 install -Dm755 packaging/gpcast-openrc-user ~/.config/rc/init.d/gpcastd
@@ -63,36 +60,7 @@ rc-update --user add gpcastd default
 rc-service --user gpcastd start
 ```
 
-The daemon control socket is `$XDG_RUNTIME_DIR/gpcast.sock` (`/tmp/gpcast.sock` only when `XDG_RUNTIME_DIR` is unset).
-
-## PipeWire Camera
-
-The daemon publishes a persistent PipeWire camera node named for the GoPro. It uses fixed 1920x1080 NV12 at 30 fps with explicit BT.709 color tags. In OBS, add the stock **PipeWire Camera** source and select the GoPro camera. In browsers on Wayland, use the normal camera/screen-share permission dialog and select the GoPro camera.
-
-The universal PipeWire path intentionally uses memory-file buffers rather than DMA-BUF negotiation. This favors compatibility with stock OBS, Firefox, Chromium, and portal-based applications.
-
-## Zero-copy OBS plugin
-
-Build and install the optional OBS plugin into the user plugin directory:
-
-```sh
-make -C obs
-make -C obs install-user
-```
-
-Restart OBS, then add the `gpcast` source. The plugin receives linear DMA-BUF frames over the daemon's user socket and imports them directly as OBS textures, avoiding the PipeWire memory-copy path. The PipeWire camera remains available simultaneously for other applications.
-
-## Optional v4l2loopback mirror
-
-Applications that only understand V4L2 can use an optional loopback mirror:
-
-```sh
-sudo modprobe v4l2loopback video_nr=10 card_label="GoPro HERO13 Black" exclusive_caps=1
-```
-
-When the module is present, the daemon writes BT.709-tagged frames to the loopback device and tracks client usage. Run `gpcast doctor` to confirm discovery. The PipeWire camera is the preferred output; use loopback only for compatibility.
-
-## CLI reference
+## CLI Reference
 
 ```text
 gpcast probe [--protocol rtsp|ts|both] [--duration SECS]
@@ -105,8 +73,7 @@ gpcast stop [--socket PATH]
 gpcast doctor [--socket PATH]
 ```
 
-`probe` talks to the camera directly without the daemon. It reports camera identity, firmware, battery and thermal state, startup/access-unit/IDR latency, exact SPS dimensions and VUI colorimetry, B-frame presence, GOP and IDR indices, measured bitrate and frame rate, corrupt access units, and warm restart latency. It always attempts a final webcam stop. With `--protocol both --save-h264 capture.h264`, the files are suffixed as `capture.h264.rtsp` and `capture.h264.ts`.
-
-`set` accepts grading options `--zoom`, `--pan-x`, `--pan-y`, `--rotate`, `--mirror`, `--deband`, `--cas`, `--exposure`, `--contrast`, `--saturation`, and `--full-range-yuv`, plus camera options `--fov`, `--res`, `--protocol`, `--antiflicker`, and `--always-on`. Grading changes are merged with the daemon's current values, so only the fields passed on the command line change.
-
-`doctor` checks GPU render nodes, the PipeWire socket, daemon IPC, the user OBS plugin, optional v4l2loopback sysfs state, and GoPro USB networking including autosuspend and HTTP reachability.
+- `probe`: Talks to the camera directly without the daemon and reports identity, firmware, battery/thermal state, startup/IDR latency, SPS dimensions and VUI colorimetry, GOP structure, measured bitrate/fps, corrupt AUs, warm restart latency, and clean final stop.
+- `set`: Live zero-restart grading (`--zoom`, `--pan-x`, `--pan-y`, `--rotate`, `--mirror`, `--deband`, `--cas`, `--exposure`, `--contrast`, `--saturation`, `--full-range-yuv`) and camera controls (`--fov`, `--res`, `--protocol`, `--antiflicker`, `--always-on`).
+- `privacy`: Immediately displays the privacy slate and stops the camera sensor (`on` / `off` / `toggle`).
+- `doctor`: Verifies GPU render nodes, PipeWire socket, daemon IPC, OBS plugin, optional `v4l2loopback`, and GoPro USB/HTTP reachability.

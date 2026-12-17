@@ -93,24 +93,35 @@ fn normalize<'a>(frame: &'a mut GradedFrame, scratch: &'a mut Vec<u8>) -> Option
 }
 
 pub fn run(shared: &Shared, config: &Config) {
-    let mut mirror = Mirror::open(config).unwrap_or_else(|e| {
-        eprintln!("V4L2 mirror unavailable: {e}");
-        None
-    });
+    let mut mirror = None;
+    let mut v4l2_retry = Instant::now();
     let mut pw = None;
     let mut reconnect = Instant::now();
     let mut previous = None;
     let mut refresh = reconnect;
     let mut scratch = Vec::new();
     while !shared.stopping() {
-        if pw.is_none() && Instant::now() >= reconnect {
-            reconnect = Instant::now() + Duration::from_secs(5);
+        let now = Instant::now();
+        if pw.is_none() && now >= reconnect {
+            reconnect = now + Duration::from_secs(5);
             match PipeWireCamera::new() {
                 Ok(camera) => {
                     pw = Some(camera);
                     previous = None;
                 }
                 Err(e) => eprintln!("PipeWire unavailable: {e}"),
+            }
+        }
+        if mirror.is_none() && !config.no_v4l2 && now >= v4l2_retry {
+            v4l2_retry = now + Duration::from_secs(5);
+            match Mirror::open(config) {
+                Ok(Some(m)) => {
+                    eprintln!("V4L2 mirror attached: {}", m.camera.path().display());
+                    mirror = Some(m);
+                    previous = None;
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("V4L2 mirror unavailable: {e}"),
             }
         }
         let usage = mirror.as_mut().map_or(0, Mirror::poll);

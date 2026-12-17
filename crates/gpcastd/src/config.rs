@@ -4,7 +4,7 @@ use std::path::PathBuf;
 pub const USAGE: &str = "gpcastd [--protocol rtsp|ts] [--res 1080|720]
     [--fov linear|wide|narrow|superview] [--antiflicker 60hz|50hz]
     [--drm-device PATH] [--always-on] [--no-v4l2] [--v4l2-device PATH]
-    [--socket PATH] [--dmabuf-socket PATH] [--nmcli]";
+    [--socket PATH] [--dmabuf-socket PATH] [--no-nmcli]";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -25,7 +25,6 @@ impl Default for Settings {
     }
 }
 
-#[derive(Default)]
 pub struct Config {
     pub camera: Settings,
     pub always_on: bool,
@@ -35,6 +34,21 @@ pub struct Config {
     pub drm_device: Option<PathBuf>,
     pub socket: PathBuf,
     pub dmabuf_socket: PathBuf,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            camera: Settings::default(),
+            always_on: false,
+            nmcli: true,
+            no_v4l2: false,
+            v4l2_device: None,
+            drm_device: None,
+            socket: PathBuf::new(),
+            dmabuf_socket: PathBuf::new(),
+        }
+    }
 }
 
 impl Config {
@@ -53,6 +67,7 @@ impl Config {
             match flag.as_str() {
                 "--always-on" => config.always_on = true,
                 "--nmcli" => config.nmcli = true,
+                "--no-nmcli" => config.nmcli = false,
                 "--no-v4l2" => config.no_v4l2 = true,
                 "--v4l2-device" => config.v4l2_device = Some(value()?.into()),
                 "--drm-device" => config.drm_device = Some(value()?.into()),
@@ -119,12 +134,13 @@ mod tests {
             |s: &str| Config::parse(s.split_whitespace().map(str::to_owned), Some("run".into()));
         let defaults = parse("").unwrap();
         assert_eq!(defaults.camera.protocol, StreamProtocol::Rtsp);
+        assert!(defaults.nmcli);
         assert_eq!(defaults.socket, PathBuf::from("run/gpcast.sock"));
         assert_eq!(
             defaults.dmabuf_socket,
             PathBuf::from("run/gpcast-dmabuf.sock")
         );
-        let c = parse("--res 720 --protocol ts --antiflicker 50hz --fov superview --always-on --no-v4l2 --socket ctl --dmabuf-socket obs --drm-device gpu --v4l2-device video").unwrap();
+        let c = parse("--res 720 --protocol ts --antiflicker 50hz --fov superview --always-on --no-v4l2 --no-nmcli --socket ctl --dmabuf-socket obs --drm-device gpu --v4l2-device video").unwrap();
         assert_eq!(
             c.camera,
             Settings {
@@ -134,7 +150,7 @@ mod tests {
                 fov: WebcamFov::SuperView
             }
         );
-        assert!(c.always_on && c.no_v4l2);
+        assert!(c.always_on && c.no_v4l2 && !c.nmcli);
         assert_eq!(c.drm_device, Some("gpu".into()));
         assert_eq!(c.v4l2_device, Some("video".into()));
         for bad in [
