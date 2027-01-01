@@ -43,50 +43,36 @@ say() {
   printf '==> %s\n' "$*"
 }
 
-kdialog_text() {
-  printf '<pre>%s</pre>' "$(printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
+SRC_UI="$SCRIPT_DIR/bin/frameline-ui"
+if [[ -f "$SCRIPT_DIR/Cargo.toml" ]]; then
+  SRC_UI="$SCRIPT_DIR/target/release/frameline-ui"
+fi
+SRC_SERVICE="${SRC_UI%/*}/frameline-service"
+
+gui_dialog() {
+  local kind="$1" title="$2" body="$3"
+  [[ "$GUI_MODE" == 1 && -x "$SRC_UI" && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || return 1
+  printf '%s' "$body" | "$SRC_UI" "$kind" "$title"
 }
 
 gui_info() {
-  local title="$1" body="$2"
-  if [[ "${GUI_MODE}" -eq 1 ]]; then
-    if command -v kdialog >/dev/null 2>&1; then
-      kdialog --title "${title}" --msgbox "$(kdialog_text "$body")" || true
-      return
-    elif command -v zenity >/dev/null 2>&1; then
-      zenity --info --title="${title}" --no-markup --text="${body}" --width=560 || true
-      return
-    fi
-  fi
-  printf '\n%s\n%s\n' "${title}" "${body}"
+  gui_dialog --message "$@" || printf '\n%s\n%s\n' "$1" "$2"
 }
 
 gui_error() {
-  local title="$1" body="$2"
-  if [[ "${GUI_MODE}" -eq 1 ]]; then
-    if command -v kdialog >/dev/null 2>&1; then
-      kdialog --title "${title}" --error "$(kdialog_text "$body")" || true
-      return
-    elif command -v zenity >/dev/null 2>&1; then
-      zenity --error --title="${title}" --no-markup --text="${body}" --width=560 || true
-      return
+  if ! gui_dialog --message "$@"; then
+    printf '\nERROR: %s\n%s\n' "$1" "$2" >&2
+    # Source builds can fail before the Nuski executable exists.
+    if (( GUI_MODE )) && command -v notify-send >/dev/null; then
+      notify-send -a Frameline "$1" "$2" || true
     fi
   fi
-  printf '\nERROR: %s\n%s\n' "${title}" "${body}" >&2
 }
 
 gui_question() {
-  local title="$1" body="$2"
-  if [[ "${GUI_MODE}" -eq 1 ]]; then
-    if command -v kdialog >/dev/null 2>&1; then
-      kdialog --title "${title}" --yesno "$(kdialog_text "$body")"
-      return $?
-    elif command -v zenity >/dev/null 2>&1; then
-      zenity --question --title="${title}" --no-markup --text="${body}" --width=540
-      return $?
-    fi
+  if (( GUI_MODE )); then
+    gui_dialog --confirm "$@"
   fi
-  return 0
 }
 
 stop_daemon() {
@@ -121,6 +107,7 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
     "${BIN_DST}/frameline" \
     "${BIN_DST}/framelined" \
     "${BIN_DST}/frameline-ui" \
+    "${BIN_DST}/frameline-service" \
     "${AUTOSTART_DST}/frameline.desktop" \
     "${APP_DST}/frameline.desktop" \
     "${ICON_DST}/frameline.svg" \
@@ -137,13 +124,12 @@ fi
 SRC_OBS=""
 if [[ -f "${SCRIPT_DIR}/Cargo.toml" ]]; then
   say "Building release binaries from source..."
-  if ! (cd "$SCRIPT_DIR" && cargo build --release --locked --workspace); then
-    gui_error "Build Failed" "Check that Rust and build dependencies are installed. Run ./install.sh in a terminal for details."
+  if ! make -C "$SCRIPT_DIR" build; then
+    gui_error "Build Failed" "Check Rust, C++20, CMake, Nuski (NUSKI_DIR), and the media dependencies. Run ./install.sh in a terminal for details."
     exit 1
   fi
   SRC_FRAMELINE="${SCRIPT_DIR}/target/release/frameline"
   SRC_FRAMELINED="${SCRIPT_DIR}/target/release/framelined"
-  SRC_UI="${SCRIPT_DIR}/packaging/frameline-ui.sh"
   say "Building OBS zero-copy plugin..."
   if make -C "${SCRIPT_DIR}/obs" && [[ -f "${SCRIPT_DIR}/obs/obs-frameline.so" ]]; then
     SRC_OBS="${SCRIPT_DIR}/obs/obs-frameline.so"
@@ -153,13 +139,16 @@ if [[ -f "${SCRIPT_DIR}/Cargo.toml" ]]; then
 elif [[ -x "${SCRIPT_DIR}/bin/frameline" && -x "${SCRIPT_DIR}/bin/framelined" ]]; then
   SRC_FRAMELINE="${SCRIPT_DIR}/bin/frameline"
   SRC_FRAMELINED="${SCRIPT_DIR}/bin/framelined"
-  SRC_UI="${SCRIPT_DIR}/bin/frameline-ui"
   if ! load_error="$("$SRC_FRAMELINE" --help 2>&1)"; then
     gui_error "Incompatible release bundle" "Cannot load bin/frameline. Check shared libraries and CPU architecture. $load_error"
     exit 1
   fi
   if ! load_error="$("$SRC_FRAMELINED" --help 2>&1)"; then
     gui_error "Incompatible release bundle" "Cannot load bin/framelined. Check shared libraries and CPU architecture. $load_error"
+    exit 1
+  fi
+  if ! load_error="$("$SRC_UI" --help 2>&1)"; then
+    gui_error "Incompatible release bundle" "Cannot load bin/frameline-ui. Check shared libraries and CPU architecture. $load_error"
     exit 1
   fi
   if [[ -f "${SCRIPT_DIR}/obs/obs-frameline.so" ]]; then
@@ -170,7 +159,7 @@ else
   exit 1
 fi
 
-for file in "$SRC_FRAMELINE" "$SRC_FRAMELINED" "$SRC_UI" "$SCRIPT_DIR"/packaging/frameline{.svg,.desktop,-app.desktop}; do
+for file in "$SRC_FRAMELINE" "$SRC_FRAMELINED" "$SRC_UI" "$SRC_SERVICE" "$SCRIPT_DIR"/packaging/frameline{.svg,.desktop,-app.desktop}; do
   if [[ ! -s "$file" || ! -f "$file" ]]; then
     gui_error "Incomplete installation package" "Missing or empty file: $file"
     exit 1
@@ -186,6 +175,7 @@ say "Installing frameline binaries to ${BIN_DST}..."
 install -Dm755 "${SRC_FRAMELINE}" "${BIN_DST}/frameline"
 install -Dm755 "${SRC_FRAMELINED}" "${BIN_DST}/framelined"
 install -Dm755 "$SRC_UI" "${BIN_DST}/frameline-ui"
+install -Dm755 "$SRC_SERVICE" "${BIN_DST}/frameline-service"
 
 # Older installers copied a host plugin into Flatpak's separate runtime.
 rm -f -- "$LEGACY_FLATPAK_PLUGIN"
